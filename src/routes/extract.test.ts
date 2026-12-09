@@ -186,3 +186,53 @@ describe('extraction cache boundary', () => {
     await app.close();
   });
 });
+
+describe('caption fingerprint (same post, different link)', () => {
+  const LONG_CAPTION =
+    'Garlic chicken and broccoli rice. You need 2 chicken breasts, 1 cup rice, 1 head of ' +
+    'broccoli, 4 cloves garlic, 2 tbsp soy sauce and 1 tbsp honey. Cook the rice, sear the ' +
+    'chicken for 6 minutes a side, add the broccoli and sauce, and simmer for 5 minutes.';
+  const INSTAGRAM_URL = 'https://www.instagram.com/reel/abc123/';
+
+  it('serves a repost of an extracted caption without another AI call or quota charge', async () => {
+    const store = createStore({ upstashUrl: '', upstashToken: '' });
+    const deps = makeDeps({
+      store,
+      tiktokScraper: stubScraper({ caption: `${LONG_CAPTION} #fyp #foodtok 🔥` }),
+      instagramScraper: stubScraper({ caption: `🍗 ${LONG_CAPTION} #dinner @cook` }),
+    });
+    const app = buildApp(deps);
+
+    const first = await extract(app, TIKTOK_URL);
+    expect(first.statusCode).toBe(200);
+    expect(deps.parser.parse).toHaveBeenCalledOnce();
+    const usedAfterFirst = await store.getJson<number>(
+      `q:dev:device-a:${new Date().toISOString().slice(0, 7)}`,
+    );
+
+    const second = await extract(app, INSTAGRAM_URL);
+    expect(second.statusCode).toBe(200);
+    expect(deps.parser.parse).toHaveBeenCalledOnce(); // no second AI call
+    expect(second.json().sourceUrl).toBe(INSTAGRAM_URL);
+    expect(second.json().title).toBe(first.json().title);
+    const usedAfterSecond = await store.getJson<number>(
+      `q:dev:device-a:${new Date().toISOString().slice(0, 7)}`,
+    );
+    expect(usedAfterSecond).toBe(usedAfterFirst);
+
+    // The new link is cached directly, so a third request skips the scrape too.
+    const third = await extract(app, INSTAGRAM_URL);
+    expect(third.statusCode).toBe(200);
+    expect(deps.instagramScraper.scrape).toHaveBeenCalledOnce();
+    await app.close();
+  });
+
+  it('extracts normally when a short caption cannot be fingerprinted', async () => {
+    const deps = makeDeps(); // REAL_CAPTION is under the fingerprint minimum
+    const app = buildApp(deps);
+    expect((await extract(app, TIKTOK_URL)).statusCode).toBe(200);
+    expect((await extract(app, INSTAGRAM_URL)).statusCode).toBe(200);
+    expect(deps.parser.parse).toHaveBeenCalledTimes(2);
+    await app.close();
+  });
+});
