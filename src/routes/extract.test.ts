@@ -227,6 +227,35 @@ describe('caption fingerprint (same post, different link)', () => {
     await app.close();
   });
 
+  it('does not reuse a video-derived recipe for another link with the same boilerplate caption', async () => {
+    const store = createStore({ upstashUrl: '', upstashToken: '' });
+    const firstVideoRecipe: ParsedRecipe = { ...sufficientRecipe, title: 'First video recipe' };
+    const secondVideoRecipe: ParsedRecipe = { ...sufficientRecipe, title: 'Second video recipe' };
+    const parseVideo = vi
+      .fn<() => Promise<ParsedRecipe>>()
+      .mockResolvedValueOnce(firstVideoRecipe)
+      .mockResolvedValueOnce(secondVideoRecipe);
+    const deps = makeDeps({
+      store,
+      tiktokScraper: stubScraper({ caption: LONG_CAPTION, videoUrl: 'https://cdn.example/1.mp4' }),
+      instagramScraper: stubScraper({ caption: LONG_CAPTION, videoUrl: 'https://cdn.example/2.mp4' }),
+      parser: { parse: vi.fn(async () => ({ ...insufficientRecipe, isRecipe: false })) },
+      videoParser: { parseVideo },
+      videoFallbackEnabled: true,
+    });
+    const app = buildApp(deps);
+
+    const first = await extract(app, TIKTOK_URL);
+    expect(first.statusCode).toBe(200);
+    expect(first.json().title).toBe('First video recipe');
+
+    const second = await extract(app, INSTAGRAM_URL);
+    expect(second.statusCode).toBe(200);
+    expect(second.json().title).toBe('Second video recipe');
+    expect(parseVideo).toHaveBeenCalledTimes(2);
+    await app.close();
+  });
+
   it('extracts normally when a short caption cannot be fingerprinted', async () => {
     const deps = makeDeps(); // REAL_CAPTION is under the fingerprint minimum
     const app = buildApp(deps);

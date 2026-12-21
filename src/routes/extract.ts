@@ -543,7 +543,11 @@ export function registerExtractRoute(app: FastifyInstance, deps: ExtractDeps): v
       }
 
       await store.setJson(cacheKey(canonical), recipe, cacheTtlSeconds);
-      if (fingerprint) {
+      // Only record the caption when the caption text alone was sufficient
+      // (Level 1 or 2). A recipe derived from the video belongs to this post's
+      // video, not to its caption - a creator's fixed boilerplate caption must
+      // not hand this video's recipe to their next video.
+      if (fingerprint && (level1Sufficient || level2Sufficient)) {
         await store.setJson(captionCacheKey(fingerprint), canonical, cacheTtlSeconds);
       }
 
