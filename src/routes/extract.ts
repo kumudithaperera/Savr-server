@@ -10,6 +10,7 @@ import type { TikTokScraper } from '../services/tiktok.js';
 import type { WebScraper } from '../services/web.js';
 import { negativeExtractKey } from '../lib/ai-cache.js';
 import { countAi } from '../lib/ai-stats.js';
+import { captionFingerprint } from '../lib/caption-fingerprint.js';
 import { assessCaption, assessCompleteness } from '../lib/completeness.js';
 import { facetsFromParsed } from '../lib/facet-rules.js';
 import { resolveEntitlement } from '../lib/entitlement.js';
@@ -103,6 +104,18 @@ export function cacheKey(canonical: string): string {
   const versioned = `${EXTRACT_VERSION}:${canonical}`;
   return `cache:extract:${createHash('sha256').update(versioned).digest('hex')}`;
 }
+
+/**
+ * Points a caption fingerprint (`lib/caption-fingerprint.ts`) at the canonical
+ * post that was extracted for it, so the same caption reached through another
+ * link reuses that result. Versioned with the extraction output it points to.
+ */
+export function captionCacheKey(fingerprint: string): string {
+  return `cache:caption:${EXTRACT_VERSION}:${fingerprint}`;
+}
+
+/** Monthly count of extractions served from a caption match. */
+export const captionHitStatsKey = (now: Date) => `stats:caption-hit:${monthKey(now)}`;
 
 /**
  * How long a link that held no recipe keeps failing fast. Short, because a
@@ -253,7 +266,8 @@ async function tryVideoFallback(
 /**
  * Registers `POST /extract`. The pipeline: validate URL -> serve from cache if
  * we've seen this link -> meter (global circuit breaker, then per-device monthly
- * quota) for Instagram/TikTok only -> pick the scraper -> DeepSeek text parse,
+ * quota) for Instagram/TikTok only -> pick the scraper -> serve from cache if
+ * we've seen this caption under another link -> DeepSeek text parse,
  * then Gemini text parse if that's insufficient, then Gemini video analysis if
  * both are (skipping straight to video when the caption is already known-bad)
  * -> merge results -> normalize -> cache -> return ExtractedRecipe. Error
@@ -336,6 +350,24 @@ export function registerExtractRoute(app: FastifyInstance, deps: ExtractDeps): v
     // again for a week without re-running up to three model calls.
     try {
       const scraped = await scraperFor(platform, deps).scrape(url);
+
+      // Same caption already extracted from another link (a cross-posted or
+      // reposted reel): reuse that result. Like a cache hit, it skips every
+      // model call, isn't charged to the caller's quota and adds nothing new to
+      // Discover. The scrape was already paid for, so only social posts, where
+      // the AI is the expensive part, are checked.
+      const fingerprint = metered ? captionFingerprint(scraped.caption) : null;
+      if (fingerprint) {
+        const original = await store.getJson<string>(captionCacheKey(fingerprint));
+        const repost = original ? await store.getJson<ExtractedRecipe>(cacheKey(original)) : null;
+        if (repost) {
+          request.log.info({ url, canonical, original }, 'extract served from a matching caption');
+          await store.incrWithTtl(captionHitStatsKey(now), STATS_TTL_SECONDS);
+          // Cache this link too, so the next request for it skips the scrape.
+          await store.setJson(cacheKey(canonical), repost, cacheTtlSeconds);
+          return { ...repost, sourceUrl: url };
+        }
+      }
 
       // =========================================================================
       // THREE-LEVEL EXTRACTION ARCHITECTURE
@@ -511,6 +543,13 @@ export function registerExtractRoute(app: FastifyInstance, deps: ExtractDeps): v
       }
 
       await store.setJson(cacheKey(canonical), recipe, cacheTtlSeconds);
+      // Only record the caption when the caption text alone was sufficient
+      // (Level 1 or 2). A recipe derived from the video belongs to this post's
+      // video, not to its caption - a creator's fixed boilerplate caption must
+      // not hand this video's recipe to their next video.
+      if (fingerprint && (level1Sufficient || level2Sufficient)) {
+        await store.setJson(captionCacheKey(fingerprint), canonical, cacheTtlSeconds);
+      }
 
       // A short link (vm.tiktok.com/…) can't be canonicalised before scraping,
       // but the scraper hands back the platform's own id. Writing an alias under
