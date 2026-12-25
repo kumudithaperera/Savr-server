@@ -4,11 +4,11 @@ import { sha256 } from '../lib/ai-cache.js';
 import { badRequest } from '../lib/errors.js';
 import { requireQuery } from '../lib/query.js';
 import type { Store, StoreEntry } from '../lib/store.js';
-import type { FoodMacros, FoodMicros, NutritionSource, SourcedNutrition } from '../services/nutrition.js';
+import type { FoodMacros, FoodMicros, NutritionSource, SearchOptions, SourcedNutrition } from '../services/nutrition.js';
 
 interface NutritionDeps {
   nutrition: {
-    search(query: string): Promise<SourcedNutrition | null>;
+    search(query: string, options?: SearchOptions): Promise<SourcedNutrition | null>;
   };
   store?: Store;
 }
@@ -80,14 +80,28 @@ async function runBounded<T, R>(items: T[], concurrency: number, worker: (item: 
 export function registerNutritionRoute(app: FastifyInstance, deps: NutritionDeps): void {
   const { store } = deps;
   const inflight = new Map<string, Promise<SourcedNutrition | null>>();
+  /** Lookups whose null came from an outage or a spent cap, not a real miss. */
+  const unconfirmed = new WeakSet<Promise<SourcedNutrition | null>>();
+
+  function startSearch(query: string): Promise<SourcedNutrition | null> {
+    let failed = false;
+    const pending: Promise<SourcedNutrition | null> = deps.nutrition
+      .search(query, { onUnconfirmed: () => (failed = true) })
+      .then((result) => {
+        if (failed) unconfirmed.add(pending);
+        return result;
+      });
+    return pending;
+  }
 
   async function lookupUncached(query: string, normKey: string): Promise<SourcedNutrition | null> {
     const existing = inflight.get(normKey);
     if (existing) return existing;
 
+    const search = startSearch(query);
     const promise = (async () => {
-      const result = await deps.nutrition.search(query);
-      if (store) {
+      const result = await search;
+      if (store && !unconfirmed.has(search)) {
         try {
           await store.setJson(normKey, { result } satisfies CachedNutrition, ttlFor(result));
         } catch {
@@ -178,13 +192,13 @@ export function registerNutritionRoute(app: FastifyInstance, deps: NutritionDeps
         let owner = false;
         if (!pending) {
           owner = true;
-          pending = deps.nutrition.search(q);
+          pending = startSearch(q);
           inflight.set(key, pending);
         }
         try {
           const found = await pending;
           results[q] = toDto(found);
-          if (owner && store) {
+          if (owner && store && !unconfirmed.has(pending)) {
             toCache.push({
               key,
               value: { result: found } satisfies CachedNutrition,

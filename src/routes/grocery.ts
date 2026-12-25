@@ -121,6 +121,8 @@ export function registerGroceryRoutes(app: FastifyInstance, deps: GroceryDeps): 
 
       for (const key of missing) {
         const keyPromise = batchPromise.then((answered) => answered[key] ?? null);
+        // Nobody may ever join this lookup; an unobserved rejection would exit Node.
+        keyPromise.catch(() => undefined);
         inflight.set(key, keyPromise);
       }
 

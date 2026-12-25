@@ -14,7 +14,7 @@ import { captionFingerprint } from '../lib/caption-fingerprint.js';
 import { assessCaption, assessCompleteness } from '../lib/completeness.js';
 import { facetsFromParsed } from '../lib/facet-rules.js';
 import { resolveEntitlement } from '../lib/entitlement.js';
-import { HttpError, atCapacity, quotaExceeded, unprocessable } from '../lib/errors.js';
+import { HttpError, atCapacity, quotaExceeded, unprocessable, rateLimited } from '../lib/errors.js';
 import { deviceIdOf } from '../lib/grants.js';
 import { mergeRecipes } from '../lib/merge.js';
 import { normalizeRecipe } from '../lib/normalize.js';
@@ -41,9 +41,12 @@ export interface ExtractLimits {
   extractCacheTtlDays: number;
   /** Daily service-wide LLM cap for non-JSON-LD web pages. Defaults to 500. */
   globalDailyWebLlmLimit?: number;
+  deviceDailyWebLlmLimit?: number;
 }
 
 const DEFAULT_GLOBAL_DAILY_WEB_LLM_LIMIT = 500;
+/** Keeps one install from spending the whole shared web-parsing budget. */
+const DEFAULT_DEVICE_DAILY_WEB_LLM_LIMIT = 25;
 const INDEX_MAX_CONCURRENT = 4;
 const INDEX_MAX_QUEUED = 100;
 
@@ -291,6 +294,8 @@ export function registerExtractRoute(app: FastifyInstance, deps: ExtractDeps): v
   const cacheTtlSeconds = limits.extractCacheTtlDays * 24 * 60 * 60;
   const webLlmLimit = limits.globalDailyWebLlmLimit ?? DEFAULT_GLOBAL_DAILY_WEB_LLM_LIMIT;
 
+  const deviceWebLlmLimit = limits.deviceDailyWebLlmLimit ?? DEFAULT_DEVICE_DAILY_WEB_LLM_LIMIT;
+
   /** In-process singleflight map keyed on `canonical` to coalesce concurrent bursts. */
   const inflight = new Map<string, Promise<ExtractedRecipe>>();
 
@@ -461,6 +466,10 @@ export function registerExtractRoute(app: FastifyInstance, deps: ExtractDeps): v
         } else if (!metered) {
           // Non-JSON-LD web pages still spend DeepSeek/Gemini; bound them with a
           // separate daily ceiling so unmetered web links can't burn unlimited AI.
+          const mine = await store.incrWithTtl(`q:web-llm:${deviceId}:${dayKey(now)}`, DAY_TTL_SECONDS);
+          if (mine > deviceWebLlmLimit) {
+            throw rateLimited('Too many web recipes parsed today. Please try again tomorrow.');
+          }
           const webLlmToday = await store.incrWithTtl(`g:day:web-llm:${dayKey(now)}`, DAY_TTL_SECONDS);
           if (webLlmToday > webLlmLimit) {
             request.log.warn({ webLlmToday }, 'global daily web LLM ceiling reached');

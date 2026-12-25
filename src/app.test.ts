@@ -640,7 +640,7 @@ describe('POST /image-search', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ url: 'https://images.example/photo.jpg' });
-    expect(deps.photoSearch.search).toHaveBeenCalledWith('pancakes');
+    expect(deps.photoSearch.search).toHaveBeenCalledWith('pancakes', expect.anything());
     await app.close();
   });
 
@@ -676,7 +676,7 @@ describe('POST /nutrition', () => {
     });
     expect(res.statusCode).toBe(200);
     expect(res.json()).toEqual({ macros, micros, source: 'usda' });
-    expect(deps.nutrition.search).toHaveBeenCalledWith('apple');
+    expect(deps.nutrition.search).toHaveBeenCalledWith('apple', expect.anything());
     await app.close();
   });
 

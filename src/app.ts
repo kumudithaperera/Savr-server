@@ -7,7 +7,7 @@ import type { VideoRecipeParser } from './services/gemini-video.js';
 import type { PhotoSearch } from './services/images.js';
 import type { FoodProfiler } from './services/food-profiles.js';
 import type { RecipeImprover } from './services/improve.js';
-import type { SourcedNutrition } from './services/nutrition.js';
+import type { SearchOptions, SourcedNutrition } from './services/nutrition.js';
 import type { ContentModerator } from './services/moderation.js';
 import type { TikTokScraper } from './services/tiktok.js';
 import type { WebScraper } from './services/web.js';
@@ -67,7 +67,7 @@ export interface AppDeps {
   photoSearch: PhotoSearch;
   /** Backs `/nutrition`, holding the USDA key the app used to ship. */
   nutrition: {
-    search(query: string): Promise<SourcedNutrition | null>;
+    search(query: string, options?: SearchOptions): Promise<SourcedNutrition | null>;
   };
   /** Shared secret guarding the expensive routes; empty disables the check (dev). */
   appSharedSecret: string;
@@ -131,7 +131,8 @@ export function buildApp(deps: AppDeps): FastifyInstance {
   const app = Fastify({
     logger: true,
     trustProxy: true,
-    connectionTimeout: 10_000,
+    // No `connectionTimeout`: it is a socket *inactivity* timeout, so it would cut
+    // off any extraction that takes longer than it while we wait on a model.
     requestTimeout: 120_000,
     keepAliveTimeout: 65_000,
   });

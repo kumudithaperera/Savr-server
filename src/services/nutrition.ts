@@ -95,6 +95,11 @@ export interface NutritionLookup {
 export type NutritionSource = 'openfoodfacts' | 'usda' | 'deepseek';
 
 /** A lookup result plus the source that produced it, for ODbL attribution. */
+export interface SearchOptions {
+  /** Called when a null result means "couldn't check", so it must not be cached. */
+  onUnconfirmed?: () => void;
+}
+
 export interface SourcedNutrition {
   nutrition: FoodNutrition;
   source: NutritionSource;
@@ -358,18 +363,26 @@ export function createBrandFirstNutritionLookup(deps: {
   store?: Store;
   deepseekDailyCap?: number;
 }): {
-  search(query: string): Promise<SourcedNutrition | null>;
+  search(query: string, options?: SearchOptions): Promise<SourcedNutrition | null>;
 } {
   const deepseekDailyCap = deps.deepseekDailyCap ?? DEFAULT_DEEPSEEK_NUTRITION_DAILY_CAP;
 
-  async function tryDeepSeekFallback(query: string): Promise<SourcedNutrition | null> {
-    if (!deps.deepseek) return null;
+  async function tryDeepSeekFallback(
+    query: string,
+    options?: SearchOptions,
+  ): Promise<SourcedNutrition | null> {
+    // USDA failed, so without a model answer this "no result" is not a real miss.
+    const unconfirmed = () => {
+      options?.onUnconfirmed?.();
+      return null;
+    };
+    if (!deps.deepseek) return unconfirmed();
     if (deps.store) {
       const today = await deps.store.incrWithTtl(
         `g:day:nutrition:deepseek:${dayKey(new Date())}`,
         DAY_TTL_SECONDS,
       );
-      if (today > deepseekDailyCap) return null;
+      if (today > deepseekDailyCap) return unconfirmed();
       await countAi(deps.store, 'deepseek');
     }
     const deepseek = await deps.deepseek.search(query);
@@ -377,7 +390,7 @@ export function createBrandFirstNutritionLookup(deps: {
   }
 
   return {
-    async search(query: string): Promise<SourcedNutrition | null> {
+    async search(query: string, options?: SearchOptions): Promise<SourcedNutrition | null> {
       const clean = sanitizeQuery(query);
       if (!clean) {
         const usda = await deps.usda.search(query);
@@ -390,7 +403,7 @@ export function createBrandFirstNutritionLookup(deps: {
           const usda = await deps.usda.search(query);
           return usda ? { nutrition: usda, source: 'usda' } : null;
         } catch {
-          return tryDeepSeekFallback(query);
+          return tryDeepSeekFallback(query, options);
         }
       }
 
@@ -406,7 +419,7 @@ export function createBrandFirstNutritionLookup(deps: {
         const usda = await deps.usda.search(query);
         return usda ? { nutrition: usda, source: 'usda' } : null;
       } catch {
-        return tryDeepSeekFallback(query);
+        return tryDeepSeekFallback(query, options);
       }
     },
   };

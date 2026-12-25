@@ -42,17 +42,18 @@ export function registerImageSearchRoute(app: FastifyInstance, deps: ImageSearch
       if (cached) return { url: cached.url };
     }
 
+    let failed = false;
     let pending = inflight.get(key);
     let owner = false;
     if (!pending) {
       owner = true;
-      pending = deps.photoSearch.search(query);
+      pending = deps.photoSearch.search(query, { onUnconfirmed: () => (failed = true) });
       inflight.set(key, pending);
     }
 
     try {
       const url = await pending;
-      if (owner && store) {
+      if (owner && store && !failed) {
         try {
           await store.setJson(
             key,

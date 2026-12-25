@@ -143,6 +143,19 @@ const STALE_TTL_SECONDS = 24 * 60 * 60;
  */
 const USER_TTL_SECONDS = 50 * 60;
 
+/**
+ * Seconds left on a JWT, read unverified. Only ever used to shorten a cache TTL;
+ * Supabase still does the verifying.
+ */
+function secondsUntilExpiry(token: string): number {
+  try {
+    const { exp } = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString()) as { exp?: unknown };
+    return typeof exp === 'number' ? Math.floor(exp - Date.now() / 1000) : Infinity;
+  } catch {
+    return Infinity;
+  }
+}
+
 /** Max keys deleted per Supabase Storage DELETE request. */
 const DELETE_CHUNK_SIZE = 100;
 /** Safety cap on Storage list/delete rounds during account purge. */
@@ -286,7 +299,8 @@ export function createSupabase(
       signal: AbortSignal.timeout(SUPABASE_TIMEOUT_MS),
     });
 
-    if (response.status === 401 || response.status === 403) return null;
+    // A rejected token says nothing about the subscription. Throwing keeps it
+    // out of the per-user cache, which every device of this user shares.
     if (!response.ok) {
       throw new Error(`supabase read failed: ${response.status}`);
     }
@@ -314,7 +328,8 @@ export function createSupabase(
       }
       const user = (await who.json()) as { id?: unknown };
       const id = typeof user?.id === 'string' && user.id ? user.id : null;
-      await store.setJson(userKey(token), { id }, USER_TTL_SECONDS);
+      const ttl = Math.min(USER_TTL_SECONDS, secondsUntilExpiry(token));
+      if (ttl > 0) await store.setJson(userKey(token), { id }, ttl);
       return id;
     } catch (error) {
       warn(`supabase: user lookup threw (${String(error)})`);
@@ -475,6 +490,14 @@ export function createSupabase(
         }
 
         if (!response.ok) {
+          const failure = (await response.json().catch(() => null)) as { code?: unknown } | null;
+          // Foreign-key violation: the account was deleted. No retry can apply
+          // it, so keep the audit row and acknowledge the event.
+          if (failure?.code === '23503') {
+            const recorded = await recordEvent(event);
+            if (recorded === 'failed') return 'failed';
+            return recorded === 'duplicate' ? 'duplicate' : 'superseded';
+          }
           warn(`supabase: process_revenuecat_event RPC failed (${response.status})`);
           return 'failed';
         }

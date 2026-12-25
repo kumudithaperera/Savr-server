@@ -17,7 +17,8 @@ interface PexelsPhoto {
 
 export interface PhotoSearch {
   /** URL of the best-matching food photo, or null when there isn't one. */
-  search(query: string): Promise<string | null>;
+  /** `onUnconfirmed` fires when null means "couldn't check", so don't cache it. */
+  search(query: string, options?: { onUnconfirmed?: () => void }): Promise<string | null>;
 }
 
 /**
@@ -29,9 +30,13 @@ export function createPexelsPhotoSearch(deps: { pexelsApiKey: string }): PhotoSe
   const apiKey = deps.pexelsApiKey.trim();
 
   return {
-    async search(query: string): Promise<string | null> {
+    async search(query, options): Promise<string | null> {
       const clean = query.trim();
-      if (!apiKey || !clean) return null;
+      const unconfirmed = () => {
+        options?.onUnconfirmed?.();
+        return null;
+      };
+      if (!apiKey || !clean) return unconfirmed();
 
       const url =
         `${PEXELS_SEARCH}?query=${encodeURIComponent(`${clean} food`)}` +
@@ -42,12 +47,12 @@ export function createPexelsPhotoSearch(deps: { pexelsApiKey: string }): PhotoSe
           headers: { Authorization: apiKey },
           signal: AbortSignal.timeout(8_000),
         });
-        if (!response.ok) return null;
+        if (!response.ok) return unconfirmed();
         const body = (await response.json()) as { photos?: PexelsPhoto[] };
         const src = body.photos?.[0]?.src;
         return src?.large ?? src?.medium ?? src?.original ?? null;
       } catch {
-        return null;
+        return unconfirmed();
       }
     },
   };
