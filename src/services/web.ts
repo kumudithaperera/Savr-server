@@ -15,6 +15,8 @@ const USER_AGENT =
 const MAX_REDIRECTS = 5;
 /** Recipe pages are well under this; anything bigger is not worth reading. */
 const MAX_PAGE_BYTES = 3 * 1024 * 1024;
+/** Upper bound on text forwarded to LLM parsers so huge JSON-LD blocks can't blow token budgets. */
+const MAX_CAPTION_CHARS = 16_000;
 const FETCH_TIMEOUT_MS = 15_000;
 
 /** Recursively finds the first schema.org Recipe node in parsed JSON-LD. */
@@ -344,7 +346,7 @@ export function createWebScraper(
           extractMeta(html, 'og:image') ??
           extractMeta(html, 'twitter:image');
         return {
-          caption: recipeNodeToText(recipe),
+          caption: recipeNodeToText(recipe).slice(0, MAX_CAPTION_CHARS),
           imageUrl: resolveImageUrl(rawImage, url),
           structured: structuredRecipe(recipe) ?? undefined,
           totalMinutes: statedMinutes(recipe),
@@ -356,7 +358,10 @@ export function createWebScraper(
         extractMeta(html, 'og:title') ?? /<title[^>]*>([^<]*)<\/title>/i.exec(html)?.[1];
       const description = extractMeta(html, 'og:description') ?? extractMeta(html, 'description');
       const text = htmlToText(html);
-      const caption = [title && `Title: ${title}`, description, text].filter(Boolean).join('\n\n');
+      const caption = [title && `Title: ${title}`, description, text]
+        .filter(Boolean)
+        .join('\n\n')
+        .slice(0, MAX_CAPTION_CHARS);
 
       if (!caption.trim()) {
         throw unprocessable('Could not read any recipe content from this page.');

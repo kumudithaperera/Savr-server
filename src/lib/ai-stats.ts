@@ -30,10 +30,16 @@ const STATS_TTL_SECONDS = 60 * 24 * 60 * 60;
 
 export const aiStatsKey = (stat: AiStat, now: Date) => `stats:ai:${stat}:${monthKey(now)}`;
 
-/** Counts one event. Never throws: a stats write must not fail the request. */
+/** Counts one or more events. Never throws: a stats write must not fail the request. */
 export async function countAi(store: Store, stat: AiStat, by = 1): Promise<void> {
+  if (by <= 0) return;
   try {
-    for (let i = 0; i < by; i++) await store.incrWithTtl(aiStatsKey(stat, new Date()), STATS_TTL_SECONDS);
+    const key = aiStatsKey(stat, new Date());
+    if (store.incrByWithTtl) {
+      await store.incrByWithTtl(key, by, STATS_TTL_SECONDS);
+      return;
+    }
+    for (let i = 0; i < by; i++) await store.incrWithTtl(key, STATS_TTL_SECONDS);
   } catch {
     // stats are best-effort
   }
@@ -43,12 +49,20 @@ export async function readAiStats(
   store: Store,
   now: Date,
 ): Promise<{ calls: Record<string, number>; saved: Record<string, number> }> {
-  const read = async (names: readonly AiStat[]) =>
-    Object.fromEntries(
-      await Promise.all(
-        names.map(async (name) => [name, (await store.getJson<number>(aiStatsKey(name, now))) ?? 0] as const),
-      ),
-    );
-  const [calls, saved] = await Promise.all([read(AI_CALLS), read(AI_SAVES)]);
+  const allStats: readonly AiStat[] = [...AI_CALLS, ...AI_SAVES];
+  const keys = allStats.map((name) => aiStatsKey(name, now));
+
+  const values = store.mgetJson
+    ? await store.mgetJson<number>(keys)
+    : await Promise.all(keys.map((key) => store.getJson<number>(key)));
+
+  const calls: Record<string, number> = {};
+  for (let i = 0; i < AI_CALLS.length; i++) {
+    calls[AI_CALLS[i]] = values[i] ?? 0;
+  }
+  const saved: Record<string, number> = {};
+  for (let i = 0; i < AI_SAVES.length; i++) {
+    saved[AI_SAVES[i]] = values[AI_CALLS.length + i] ?? 0;
+  }
   return { calls, saved };
 }

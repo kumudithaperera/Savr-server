@@ -2,8 +2,9 @@ import type { Config } from '../config.js';
 import { countAi } from '../lib/ai-stats.js';
 import { AI_CACHE_TTL_SECONDS, moderationCacheKey } from '../lib/ai-cache.js';
 import { generateContentWithRetry, thinkingOff } from '../lib/geminiFetch.js';
-import { upstreamError } from '../lib/errors.js';
+import { atCapacity, upstreamError } from '../lib/errors.js';
 import { FACET_GUIDE, FACET_SCHEMA_PROPERTIES, facetsFromParsed } from '../lib/facet-rules.js';
+import { DAY_TTL_SECONDS, dayKey } from '../lib/period.js';
 import type { RecipeFacets } from '../lib/recipe-facets.js';
 import type { Store } from '../lib/store.js';
 
@@ -269,7 +270,14 @@ export function createGeminiModerator(
  * again (and can pass once a prompt or a policy changes). A cached verdict
  * without tags still costs a call when tags are asked for.
  */
-export function withModerationCache(moderator: ContentModerator, store: Store): ContentModerator {
+/** Default service-wide daily Gemini cap for feed moderation calls. */
+export const DEFAULT_GLOBAL_DAILY_MODERATION_LIMIT = 500;
+
+export function withModerationCache(
+  moderator: ContentModerator,
+  store: Store,
+  globalDailyLimit: number = DEFAULT_GLOBAL_DAILY_MODERATION_LIMIT,
+): ContentModerator {
   return {
     async review(text, kind, image, options) {
       const key = moderationCacheKey(kind, text, image?.data);
@@ -277,6 +285,10 @@ export function withModerationCache(moderator: ContentModerator, store: Store): 
       if (cached && (!options?.facets || cached.facets)) {
         await countAi(store, 'moderateCacheHit');
         return cached.facets ? { allowed: true, facets: cached.facets } : { allowed: true };
+      }
+      const today = await store.incrWithTtl(`g:day:moderate:${dayKey(new Date())}`, DAY_TTL_SECONDS);
+      if (today > globalDailyLimit) {
+        throw atCapacity('Moderation is at capacity today.');
       }
       await countAi(store, 'moderate');
       const verdict = await moderator.review(text, kind, image, options);

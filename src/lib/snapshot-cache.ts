@@ -42,19 +42,40 @@ export interface SnapshotOptions<T> {
   warn?: (message: string) => void;
 }
 
+/**
+ * In-process singleflight table per store, coalescing concurrent cold-cache
+ * misses (`!entry`) so a burst of readers triggers one rebuild instead of N.
+ */
+const inflightByStore = new WeakMap<Store, Map<string, Promise<unknown>>>();
+
+function inflightFor(store: Store): Map<string, Promise<unknown>> {
+  let map = inflightByStore.get(store);
+  if (!map) {
+    map = new Map();
+    inflightByStore.set(store, map);
+  }
+  return map;
+}
+
 async function rebuild<T>(store: Store, key: string, refresh: () => Promise<T>): Promise<T> {
-  const value = await refresh();
-  await store.setJson(key, { value, fetchedAt: Date.now() } satisfies Snapshot<T>, SNAPSHOT_TTL_SECONDS);
-  return value;
+  try {
+    const value = await refresh();
+    await store.setJson(key, { value, fetchedAt: Date.now() } satisfies Snapshot<T>, SNAPSHOT_TTL_SECONDS);
+    return value;
+  } catch (err) {
+    // Release the rebuild lock on failure so the next caller retries immediately.
+    await store.del(`${key}:rebuild`);
+    throw err;
+  }
 }
 
 /**
  * Reads a snapshot, rebuilding it when stale or missing.
  *
  * When a stale snapshot exists, only the request that wins the rebuild lock
- * waits for the new value; everyone else gets the old one immediately. That
- * bounds the database work to one query per window without putting a cliff in
- * front of every device when the window rolls over.
+ * waits for the new value; everyone else gets the old one immediately. When no
+ * snapshot exists yet, concurrent callers in the same process coalesce onto a
+ * single in-flight rebuild instead of stampeding Postgres.
  */
 export async function cachedSnapshot<T>({
   store,
@@ -66,28 +87,65 @@ export async function cachedSnapshot<T>({
   const entry = await store.getJson<Snapshot<T>>(key);
   if (entry && Date.now() - entry.fetchedAt < freshMs) return entry.value;
 
-  const canRebuild = await store.setJsonIfAbsent(`${key}:rebuild`, Date.now(), REBUILD_LOCK_SECONDS);
-
   if (!entry) {
-    // Nothing to serve: the first caller has to wait for a value.
-    return rebuild(store, key, refresh);
+    // Nothing to serve: coalesce concurrent cold callers in-process so they
+    // share one rebuild rather than stampeding the database.
+    const inflight = inflightFor(store);
+    const existing = inflight.get(key) as Promise<T> | undefined;
+    if (existing) return existing;
+
+    const promise = (async () => {
+      await store.setJsonIfAbsent(`${key}:rebuild`, Date.now(), REBUILD_LOCK_SECONDS);
+      return rebuild(store, key, refresh);
+    })();
+    inflight.set(key, promise);
+    try {
+      return await promise;
+    } finally {
+      if (inflight.get(key) === promise) inflight.delete(key);
+    }
   }
 
+  const canRebuild = await store.setJsonIfAbsent(`${key}:rebuild`, Date.now(), REBUILD_LOCK_SECONDS);
   if (!canRebuild) return entry.value;
 
   try {
     return await rebuild(store, key, refresh);
   } catch (err) {
-    // Stale beats an error page; the lock expires and the next caller retries.
+    // Stale beats an error page; the lock is released so the next caller retries.
     warn(`[snapshot] ${key} rebuild failed, serving the previous copy: ${(err as Error).message}`);
     return entry.value;
   }
 }
 
 /**
- * Drops snapshots so the next reader rebuilds them - called after a write that
- * would otherwise take up to `freshMs` to show (a new share, an edit, a delete).
+ * Marks snapshots stale (`fetchedAt: 0`) without dropping their cached value,
+ * keeping stale-while-revalidate active so a write doesn't trigger a cold-cache
+ * stampede on the next burst of readers.
+ */
+export async function markSnapshotsStale(store: Store, keys: string[]): Promise<void> {
+  if (keys.length === 0) return;
+  const entries = store.mgetJson
+    ? await store.mgetJson<Snapshot<unknown>>(keys)
+    : await Promise.all(keys.map((key) => store.getJson<Snapshot<unknown>>(key)));
+  const updates = keys
+    .map((key, i) => {
+      const entry = entries[i];
+      return entry ? { key, value: { value: entry.value, fetchedAt: 0 } satisfies Snapshot<unknown>, ttlSeconds: SNAPSHOT_TTL_SECONDS } : null;
+    })
+    .filter((item): item is NonNullable<typeof item> => item !== null);
+  await Promise.all([
+    updates.length > 0 && store.msetJson
+      ? store.msetJson(updates)
+      : Promise.all(updates.map((u) => store.setJson(u.key, u.value, u.ttlSeconds))),
+    ...keys.map((key) => store.del(`${key}:rebuild`)),
+  ]);
+}
+
+/**
+ * Soft-invalidates snapshots so the next reader rebuilds them while any
+ * concurrent reader still receives the previous copy instead of stampeding.
  */
 export async function invalidateSnapshots(store: Store, keys: string[]): Promise<void> {
-  await Promise.all(keys.map((key) => store.del(key)));
+  await markSnapshotsStale(store, keys);
 }

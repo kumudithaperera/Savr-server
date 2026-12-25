@@ -50,8 +50,9 @@ const app = buildApp({
   photoSearch: createPexelsPhotoSearch(config),
   nutrition: createBrandFirstNutritionLookup({
     usda: createUsdaNutritionLookup(config),
-    off: createOpenFoodFactsLookup({ contactEmail: config.offContactEmail }),
+    off: createOpenFoodFactsLookup({ contactEmail: config.offContactEmail, store }),
     deepseek: config.deepseekApiKey ? createDeepSeekNutritionLookup(config) : undefined,
+    store,
   }),
   appSharedSecret: config.appSharedSecret,
   integrity,
@@ -219,3 +220,20 @@ app
     app.log.error(err);
     process.exit(1);
   });
+
+let shuttingDown = false;
+function shutdown(signal: string): void {
+  if (shuttingDown) return;
+  shuttingDown = true;
+  app.log.info({ signal }, 'shutting down gracefully');
+  app
+    .close()
+    .then(() => process.exit(0))
+    .catch((err) => {
+      app.log.error(err, 'error during graceful shutdown');
+      process.exit(1);
+    });
+}
+
+process.on('SIGTERM', () => shutdown('SIGTERM'));
+process.on('SIGINT', () => shutdown('SIGINT'));

@@ -2,20 +2,20 @@
  * Supabase access for subscription state, over PostgREST with plain `fetch`.
  *
  * No client library, for the same reason `store.ts` talks to Upstash directly:
- * two REST calls do not justify a dependency, and an injected `fetch` makes the
- * whole thing testable without a network.
+ * plain REST calls do not justify a dependency, and an injected `fetch` makes
+ * the whole thing testable without a network.
  *
  * There are two very different callers here, and the difference is the security
  * model:
  *
  *  - **Reading** an entitlement uses the *caller's own JWT* plus the public anon
- *    key. Postgres verifies the signature and the RLS policy scopes the result to
- *    that token's `auth.uid()`, so identity and lookup are a single call and the
- *    server never has to be told - or trust - who is asking. A forged, expired or
- *    `alg:none` token simply returns nothing. See `supabase/001_subscriptions.sql`.
+ *    key. Supabase verifies the signature and RLS scopes the result to that
+ *    token's `auth.uid()`. Entitlement cache entries are keyed by verified
+ *    `user_id` (`ent:uid:<userId>`) behind a short-lived token->userId cache
+ *    (<=55m) so webhooks can invalidate a user's entitlement immediately and
+ *    hourly JWT rotation doesn't create 24x dead keys per user per day.
  *  - **Writing** a subscription uses the service role key, which bypasses RLS.
- *    Only the RevenueCat webhook path does this. That key must never appear in
- *    anything the app can reach.
+ *    Only the RevenueCat webhook path does this.
  */
 
 import { createHash } from 'node:crypto';
@@ -67,6 +67,12 @@ export type DeleteOutcome = 'deleted' | 'unauthorized' | 'failed';
 /** Outcome of recording an event, so the route can answer RevenueCat correctly. */
 export type RecordOutcome = 'recorded' | 'duplicate' | 'failed';
 
+/** Outcome of applying a subscription row. Distinguishes superseded from DB failure. */
+export type ApplyOutcome = 'applied' | 'superseded' | 'failed';
+
+/** Outcome of the atomic single-transaction RevenueCat webhook RPC. */
+export type ProcessEventOutcome = 'applied' | 'duplicate' | 'superseded' | 'failed';
+
 export interface Supabase {
   /** False when the project isn't configured; every method then no-ops safely. */
   readonly configured: boolean;
@@ -80,11 +86,22 @@ export interface Supabase {
   /** Append-only event log. `duplicate` means this delivery was already applied. */
   recordEvent(event: EventWrite): Promise<RecordOutcome>;
   /**
-   * Applies a subscription state, but only if `last_event_ms` is newer than what
-   * is stored. Returns whether the write landed; false means a newer event had
-   * already won, which is a success from the caller's point of view.
+   * Applies a subscription state, only when `last_event_ms >= stored`.
+   * Returns `'applied'`, `'superseded'` (a strictly newer event already won),
+   * or `'failed'` (transient DB/network error - caller must return 500).
    */
-  applySubscription(row: SubscriptionWrite): Promise<boolean>;
+  applySubscription(row: SubscriptionWrite): Promise<ApplyOutcome>;
+  /**
+   * Atomic single-transaction RPC (`process_revenuecat_event`) that records
+   * the event and applies the subscription in one Postgres transaction, falling
+   * back cleanly to `recordEvent` + `applySubscription` if the RPC is absent.
+   */
+  processRevenueCatEvent?(
+    event: EventWrite,
+    row: SubscriptionWrite | null,
+  ): Promise<ProcessEventOutcome>;
+  /** Invalidates the cached entitlement for `userId` (called by webhooks). */
+  invalidateEntitlement?(userId: string): Promise<void>;
   /**
    * Deletes the account the caller's JWT belongs to. Supabase resolves the token
    * to a user first, so the id deleted is never one the caller chose. Their
@@ -104,20 +121,45 @@ export interface Supabase {
 type Fetch = typeof fetch;
 type Warn = (message: string) => void;
 
+const SUPABASE_TIMEOUT_MS = 8_000;
+
 /**
  * How long a resolved entitlement is reused before asking Supabase again. Short,
- * because it delays a cancellation taking effect - but non-zero, because
- * otherwise every metered extraction pays a round trip to Supabase.
+ * because it delays a cancellation taking effect (if a webhook were delayed) -
+ * and non-zero so every metered extraction doesn't pay a round trip to Supabase.
  */
 const FRESH_TTL_SECONDS = 5 * 60;
 
 /**
  * How long the same entry is *kept* so it can be served stale when Supabase is
- * unreachable. Without this, a Supabase blip silently demotes paying subscribers
- * to the free cap mid-month - the same reasoning that makes the app keep its
- * stored grant when `/entitlement` fails.
+ * unreachable. Keyed by `user_id`, so one key per active user instead of 24x
+ * dead keys per day from rotating JWTs.
  */
 const STALE_TTL_SECONDS = 24 * 60 * 60;
+
+/**
+ * Short-lived token->userId cache (<= 55m, matching Supabase's 1h JWT lifetime).
+ * Keyed on a hash of the whole token so a forged JWT never hits a real user's key.
+ */
+const USER_TTL_SECONDS = 50 * 60;
+
+/**
+ * Seconds left on a JWT, read unverified. Only ever used to shorten a cache TTL;
+ * Supabase still does the verifying.
+ */
+function secondsUntilExpiry(token: string): number {
+  try {
+    const { exp } = JSON.parse(Buffer.from(token.split('.')[1] ?? '', 'base64url').toString()) as { exp?: unknown };
+    return typeof exp === 'number' ? Math.floor(exp - Date.now() / 1000) : Infinity;
+  } catch {
+    return Infinity;
+  }
+}
+
+/** Max keys deleted per Supabase Storage DELETE request. */
+const DELETE_CHUNK_SIZE = 100;
+/** Safety cap on Storage list/delete rounds during account purge. */
+const MAX_PURGE_ROUNDS = 200;
 
 interface CachedEntitlement {
   row: SubscriptionRow | null;
@@ -126,35 +168,21 @@ interface CachedEntitlement {
 }
 
 /**
- * Cache key for a token.
- *
- * Keyed on a hash of the **whole token**, deliberately, and never on the `sub`
- * claim inside it. Reading `sub` out of an unverified JWT and using it as a cache
- * key would let anyone mint a token naming a subscriber's user id and be handed
- * that subscriber's cached entitlement - a self-grant, exactly the hole this file
- * exists to close. Hashing the token means a forged one gets its own key, misses,
- * fails verification at Postgres and caches as "no entitlement".
- *
- * Supabase access tokens rotate roughly hourly, so entries turn over on their own.
- */
-/**
  * The private bucket the app syncs recipe photos into (supabase/006_sync.sql),
  * one folder per user id. Storage doesn't cascade from `auth.users`, so account
  * deletion empties the user's folder itself.
  */
 export const SYNC_IMAGE_BUCKET = 'user-recipe-images';
 
-function tokenKey(token: string): string {
-  return `ent:tok:${createHash('sha256').update(token).digest('hex').slice(0, 32)}`;
+/** Entitlement cache key per verified user id (invalidatable by webhooks). */
+export function entitlementUserKey(userId: string): string {
+  return `ent:uid:${userId}`;
 }
 
-/** Cache key for a token's verified user id. Same whole-token hashing as above. */
+/** Cache key for a token's verified user id. Whole-token hash prevents forgery. */
 function userKey(token: string): string {
   return `auth:uid:${createHash('sha256').update(token).digest('hex').slice(0, 32)}`;
 }
-
-/** How long a verified user id is reused. Tokens live about an hour. */
-const USER_TTL_SECONDS = 5 * 60;
 
 export function createSupabase(
   config: SupabaseConfig,
@@ -176,47 +204,88 @@ export function createSupabase(
   });
 
   /**
-   * Removes every synced photo in the user's folder. Returns false if that
-   * couldn't be confirmed, so the account isn't deleted with their photos left
-   * behind under an id nobody can sign in as any more. A bucket that doesn't
-   * exist (006 never run) holds nothing to remove.
+   * Removes every synced photo under the user's prefix, recursively descending
+   * into any subfolder placeholder (`id === null`) and chunking deletes to 100
+   * keys per call. Returns false if complete removal couldn't be confirmed.
    */
   async function purgeSyncedImages(userId: string): Promise<boolean> {
-    const prefix = `${userId}/`;
-    for (let round = 0; round < 50; round++) {
+    const prefixes: string[] = [`${userId}/`];
+    const seenPrefixes = new Set<string>(prefixes);
+    let rounds = 0;
+
+    while (prefixes.length > 0) {
+      if (++rounds > MAX_PURGE_ROUNDS) {
+        warn('supabase: synced image purge did not finish');
+        return false;
+      }
+
+      const prefix = prefixes[0];
       const list = await doFetch(`${base}/storage/v1/object/list/${SYNC_IMAGE_BUCKET}`, {
         method: 'POST',
         headers: serviceHeaders(),
         body: JSON.stringify({ prefix, limit: 1000, offset: 0 }),
+        signal: AbortSignal.timeout(SUPABASE_TIMEOUT_MS),
       });
       if (list.status === 400 || list.status === 404) return true;
       if (!list.ok) {
         warn(`supabase: synced image list failed (${list.status})`);
         return false;
       }
-      const objects = (await list.json()) as { name?: unknown }[];
-      const names = (Array.isArray(objects) ? objects : [])
-        .map((object) => object?.name)
-        .filter((name): name is string => typeof name === 'string' && name.length > 0);
-      if (names.length === 0) return true;
-      const removed = await doFetch(`${base}/storage/v1/object/${SYNC_IMAGE_BUCKET}`, {
-        method: 'DELETE',
-        headers: serviceHeaders(),
-        body: JSON.stringify({ prefixes: names.map((name) => `${prefix}${name}`) }),
-      });
-      if (!removed.ok) {
-        warn(`supabase: synced image delete failed (${removed.status})`);
-        return false;
+
+      const rawObjects = (await list.json()) as { name?: unknown; id?: unknown }[];
+      const objects = Array.isArray(rawObjects) ? rawObjects : [];
+
+      const filePaths: string[] = [];
+      let queuedSubfolders = false;
+
+      for (const obj of objects) {
+        if (typeof obj?.name !== 'string' || obj.name.length === 0) continue;
+        // Supabase Storage returns folder placeholders with `id: null`.
+        if (obj.id === null) {
+          const sub = `${prefix}${obj.name.replace(/\/+$/, '')}/`;
+          if (!seenPrefixes.has(sub)) {
+            seenPrefixes.add(sub);
+            prefixes.push(sub);
+            queuedSubfolders = true;
+          }
+        } else {
+          filePaths.push(`${prefix}${obj.name}`);
+        }
+      }
+
+      if (filePaths.length === 0) {
+        // Nothing deletable at this prefix; move on to queued subfolders (if any).
+        prefixes.shift();
+        continue;
+      }
+
+      for (let i = 0; i < filePaths.length; i += DELETE_CHUNK_SIZE) {
+        const chunk = filePaths.slice(i, i + DELETE_CHUNK_SIZE);
+        const removed = await doFetch(`${base}/storage/v1/object/${SYNC_IMAGE_BUCKET}`, {
+          method: 'DELETE',
+          headers: serviceHeaders(),
+          body: JSON.stringify({ prefixes: chunk }),
+          signal: AbortSignal.timeout(SUPABASE_TIMEOUT_MS),
+        });
+        if (!removed.ok) {
+          warn(`supabase: synced image delete failed (${removed.status})`);
+          return false;
+        }
+      }
+
+      // If this page had fewer than 1000 entries and no new subfolders were left
+      // un-traversed at this prefix, we still re-list once only if we hit a full
+      // page or only had files; to confirm emptiness we re-list when full or
+      // when there were no subfolders, or shift if only subfolders remain.
+      if (objects.length < 1000 && queuedSubfolders) {
+        prefixes.shift();
       }
     }
-    warn('supabase: synced image purge did not finish');
-    return false;
+
+    return true;
   }
 
   async function readFromSupabase(token: string): Promise<SubscriptionRow | null> {
-    // `limit=1` is belt and braces - RLS already restricts this to one row, and
-    // `user_id` is the primary key - but it keeps a policy mistake from turning
-    // into a full table read.
     const url =
       `${base}/rest/v1/subscriptions` +
       `?select=user_id,plan,expires_at&limit=1`;
@@ -224,22 +293,136 @@ export function createSupabase(
     const response = await doFetch(url, {
       headers: {
         apikey: config.anonKey,
-        // The caller's token, forwarded untouched. Postgres verifies it; we do
-        // not parse it, and nothing in it is trusted before that point.
         authorization: `Bearer ${token}`,
         accept: 'application/json',
       },
+      signal: AbortSignal.timeout(SUPABASE_TIMEOUT_MS),
     });
 
-    // 401/403 is the normal answer for an expired or invalid token, not an
-    // outage - it means "no entitlement", and is cached as such.
-    if (response.status === 401 || response.status === 403) return null;
+    // A rejected token says nothing about the subscription. Throwing keeps it
+    // out of the per-user cache, which every device of this user shares.
     if (!response.ok) {
       throw new Error(`supabase read failed: ${response.status}`);
     }
 
     const rows = (await response.json()) as SubscriptionRow[];
     return Array.isArray(rows) && rows.length > 0 ? rows[0] : null;
+  }
+
+  async function resolveUserId(token: string): Promise<string | null> {
+    if (!configured || !token) return null;
+    const cached = await store.getJson<{ id: string | null }>(userKey(token));
+    if (cached) return cached.id;
+    try {
+      const who = await doFetch(`${base}/auth/v1/user`, {
+        headers: { apikey: config.anonKey, authorization: `Bearer ${token}` },
+        signal: AbortSignal.timeout(SUPABASE_TIMEOUT_MS),
+      });
+      if (who.status === 401 || who.status === 403) {
+        await store.setJson(userKey(token), { id: null }, Math.min(FRESH_TTL_SECONDS, USER_TTL_SECONDS));
+        return null;
+      }
+      if (!who.ok) {
+        warn(`supabase: user lookup failed (${who.status})`);
+        return null;
+      }
+      const user = (await who.json()) as { id?: unknown };
+      const id = typeof user?.id === 'string' && user.id ? user.id : null;
+      const ttl = Math.min(USER_TTL_SECONDS, secondsUntilExpiry(token));
+      if (ttl > 0) await store.setJson(userKey(token), { id }, ttl);
+      return id;
+    } catch (error) {
+      warn(`supabase: user lookup threw (${String(error)})`);
+      return null;
+    }
+  }
+
+  async function recordEvent(event: EventWrite): Promise<RecordOutcome> {
+    if (!canWrite) return 'failed';
+    try {
+      const response = await doFetch(`${base}/rest/v1/revenuecat_events`, {
+        method: 'POST',
+        headers: serviceHeaders({ prefer: 'return=minimal' }),
+        body: JSON.stringify({
+          id: event.id,
+          type: event.type,
+          app_user_id: event.app_user_id,
+          event_timestamp_ms: event.event_timestamp_ms,
+          payload: event.payload,
+        }),
+        signal: AbortSignal.timeout(SUPABASE_TIMEOUT_MS),
+      });
+
+      if (response.status === 409) return 'duplicate';
+      if (!response.ok) {
+        warn(`supabase: event insert failed (${response.status})`);
+        return 'failed';
+      }
+      return 'recorded';
+    } catch (error) {
+      warn(`supabase: event insert threw (${String(error)})`);
+      return 'failed';
+    }
+  }
+
+  async function applySubscription(row: SubscriptionWrite): Promise<ApplyOutcome> {
+    if (!canWrite) return 'failed';
+
+    const tryPatch = async (): Promise<'applied' | 'miss' | 'failed'> => {
+      const patch = await doFetch(
+        `${base}/rest/v1/subscriptions` +
+          `?user_id=eq.${encodeURIComponent(row.user_id)}` +
+          `&last_event_ms=lte.${row.last_event_ms}`,
+        {
+          method: 'PATCH',
+          headers: serviceHeaders({ prefer: 'return=representation' }),
+          body: JSON.stringify({ ...row, updated_at: new Date().toISOString() }),
+          signal: AbortSignal.timeout(SUPABASE_TIMEOUT_MS),
+        },
+      );
+      if (!patch.ok) {
+        warn(`supabase: subscription patch failed (${patch.status})`);
+        return 'failed';
+      }
+      const updated = (await patch.json()) as unknown[];
+      return Array.isArray(updated) && updated.length > 0 ? 'applied' : 'miss';
+    };
+
+    try {
+      const first = await tryPatch();
+      if (first === 'failed') return 'failed';
+      if (first === 'applied') {
+        await store.del(entitlementUserKey(row.user_id));
+        return 'applied';
+      }
+
+      const insert = await doFetch(`${base}/rest/v1/subscriptions`, {
+        method: 'POST',
+        headers: serviceHeaders({ prefer: 'return=minimal' }),
+        body: JSON.stringify(row),
+        signal: AbortSignal.timeout(SUPABASE_TIMEOUT_MS),
+      });
+      if (insert.status === 409) {
+        // Retry PATCH once in case a concurrent older event inserted the row
+        // between our first PATCH and this POST.
+        const retry = await tryPatch();
+        if (retry === 'failed') return 'failed';
+        if (retry === 'applied') {
+          await store.del(entitlementUserKey(row.user_id));
+          return 'applied';
+        }
+        return 'superseded';
+      }
+      if (!insert.ok) {
+        warn(`supabase: subscription insert failed (${insert.status})`);
+        return 'failed';
+      }
+      await store.del(entitlementUserKey(row.user_id));
+      return 'applied';
+    } catch (error) {
+      warn(`supabase: subscription write threw (${String(error)})`);
+      return 'failed';
+    }
   }
 
   return {
@@ -249,7 +432,10 @@ export function createSupabase(
     async subscriptionForToken(token: string): Promise<SubscriptionRow | null> {
       if (!configured || !token) return null;
 
-      const key = tokenKey(token);
+      const userId = await resolveUserId(token);
+      if (!userId) return null;
+
+      const key = entitlementUserKey(userId);
       const cached = await store.getJson<CachedEntitlement>(key);
       const now = Date.now();
       if (cached && now - cached.at < FRESH_TTL_SECONDS * 1000) return cached.row;
@@ -259,78 +445,90 @@ export function createSupabase(
         await store.setJson(key, { row, at: now } satisfies CachedEntitlement, STALE_TTL_SECONDS);
         return row;
       } catch (error) {
-        // Serve stale rather than demote a paying subscriber because Supabase
-        // blinked. With nothing cached this returns null - i.e. the free cap -
-        // which is the safe direction to fail: an outage must never *grant*.
         warn(`supabase: entitlement read failed, using cached value (${String(error)})`);
         return cached?.row ?? null;
       }
     },
 
-    async recordEvent(event: EventWrite): Promise<RecordOutcome> {
+    recordEvent,
+    applySubscription,
+
+    async processRevenueCatEvent(
+      event: EventWrite,
+      row: SubscriptionWrite | null,
+    ): Promise<ProcessEventOutcome> {
       if (!canWrite) return 'failed';
       try {
-        const response = await doFetch(`${base}/rest/v1/revenuecat_events`, {
+        const response = await doFetch(`${base}/rest/v1/rpc/process_revenuecat_event`, {
           method: 'POST',
-          headers: serviceHeaders({ prefer: 'return=minimal' }),
+          headers: serviceHeaders(),
           body: JSON.stringify({
-            id: event.id,
-            type: event.type,
-            app_user_id: event.app_user_id,
-            event_timestamp_ms: event.event_timestamp_ms,
-            payload: event.payload,
+            p_event_id: event.id,
+            p_event_type: event.type,
+            p_app_user_id: event.app_user_id,
+            p_payload: event.payload,
+            p_user_id: row?.user_id ?? null,
+            p_status: row?.plan ?? 'free',
+            p_product_id: row?.product_id ?? null,
+            p_store: row?.store ?? null,
+            p_expires_at: row?.expires_at ?? null,
+            p_last_event_ms: event.event_timestamp_ms,
+            p_entitlement_id: row?.entitlement_id ?? null,
+            p_period_type: row?.period_type ?? null,
+            p_will_renew: row?.will_renew ?? false,
           }),
+          signal: AbortSignal.timeout(SUPABASE_TIMEOUT_MS),
         });
 
-        // 409 = primary-key conflict = RevenueCat redelivered an event we already
-        // applied. That is the idempotency guarantee working, so it is a success.
-        if (response.status === 409) return 'duplicate';
+        if (response.status === 404) {
+          // Migration 008 not applied yet: fall back cleanly to 2-step write.
+          const recorded = await recordEvent(event);
+          if (recorded === 'duplicate') return 'duplicate';
+          if (recorded === 'failed') return 'failed';
+          if (!row) return 'applied';
+          return applySubscription(row);
+        }
+
         if (!response.ok) {
-          warn(`supabase: event insert failed (${response.status})`);
+          const failure = (await response.json().catch(() => null)) as { code?: unknown } | null;
+          // Foreign-key violation: the account was deleted. No retry can apply
+          // it, so keep the audit row and acknowledge the event.
+          if (failure?.code === '23503') {
+            const recorded = await recordEvent(event);
+            if (recorded === 'failed') return 'failed';
+            return recorded === 'duplicate' ? 'duplicate' : 'superseded';
+          }
+          warn(`supabase: process_revenuecat_event RPC failed (${response.status})`);
           return 'failed';
         }
-        return 'recorded';
+
+        const result = (await response.json()) as unknown;
+        if (result === 'duplicate' || result === 'applied' || result === 'superseded') {
+          if (result === 'applied' && row) {
+            await store.del(entitlementUserKey(row.user_id));
+          }
+          return result;
+        }
+        warn(`supabase: unexpected process_revenuecat_event result: ${String(result)}`);
+        return 'failed';
       } catch (error) {
-        warn(`supabase: event insert threw (${String(error)})`);
+        warn(`supabase: process_revenuecat_event threw (${String(error)})`);
         return 'failed';
       }
     },
 
-    async userIdForToken(token: string): Promise<string | null> {
-      if (!configured || !token) return null;
-      const cached = await store.getJson<{ id: string | null }>(userKey(token));
-      if (cached) return cached.id;
-      try {
-        // Supabase verifies the token. Never read `sub` out of the JWT ourselves.
-        const who = await doFetch(`${base}/auth/v1/user`, {
-          headers: { apikey: config.anonKey, authorization: `Bearer ${token}` },
-        });
-        if (who.status === 401 || who.status === 403) {
-          await store.setJson(userKey(token), { id: null }, USER_TTL_SECONDS);
-          return null;
-        }
-        if (!who.ok) {
-          warn(`supabase: user lookup failed (${who.status})`);
-          return null;
-        }
-        const user = (await who.json()) as { id?: unknown };
-        const id = typeof user?.id === 'string' && user.id ? user.id : null;
-        await store.setJson(userKey(token), { id }, USER_TTL_SECONDS);
-        return id;
-      } catch (error) {
-        warn(`supabase: user lookup threw (${String(error)})`);
-        return null;
-      }
+    async invalidateEntitlement(userId: string): Promise<void> {
+      await store.del(entitlementUserKey(userId));
     },
+
+    userIdForToken: resolveUserId,
 
     async deleteUserForToken(token: string): Promise<DeleteOutcome> {
       if (!canWrite || !config.anonKey || !token) return 'failed';
       try {
-        // 1. Who is this? Supabase verifies the token; a forged or expired one is
-        // a 401 here. Never read the id out of the JWT ourselves - an unverified
-        // `sub` would let anyone delete anyone.
         const who = await doFetch(`${base}/auth/v1/user`, {
           headers: { apikey: config.anonKey, authorization: `Bearer ${token}` },
+          signal: AbortSignal.timeout(SUPABASE_TIMEOUT_MS),
         });
         if (who.status === 401 || who.status === 403) return 'unauthorized';
         if (!who.ok) {
@@ -340,76 +538,27 @@ export function createSupabase(
         const user = (await who.json()) as { id?: unknown };
         if (typeof user?.id !== 'string' || !user.id) return 'unauthorized';
 
-        // 2. Their synced photos (Storage doesn't cascade from auth.users).
         if (!(await purgeSyncedImages(user.id))) return 'failed';
 
-        // 3. Delete with the service role. 404 means it is already gone, which is
-        // what the caller asked for.
         const removed = await doFetch(
           `${base}/auth/v1/admin/users/${encodeURIComponent(user.id)}`,
-          { method: 'DELETE', headers: serviceHeaders() },
+          {
+            method: 'DELETE',
+            headers: serviceHeaders(),
+            signal: AbortSignal.timeout(SUPABASE_TIMEOUT_MS),
+          },
         );
         if (!removed.ok && removed.status !== 404) {
           warn(`supabase: user delete failed (${removed.status})`);
           return 'failed';
         }
 
-        // The cached entitlement for this token would otherwise keep answering
-        // "plus" for up to five minutes after the row was cascaded away.
-        await store.setJson(tokenKey(token), { row: null, at: Date.now() } satisfies CachedEntitlement, STALE_TTL_SECONDS);
+        await store.del(entitlementUserKey(user.id));
         await store.setJson(userKey(token), { id: null }, USER_TTL_SECONDS);
         return 'deleted';
       } catch (error) {
         warn(`supabase: account delete threw (${String(error)})`);
         return 'failed';
-      }
-    },
-
-    async applySubscription(row: SubscriptionWrite): Promise<boolean> {
-      if (!canWrite) return false;
-
-      // Two steps rather than an upsert, because the write has to be conditional
-      // on the incoming event being newer and PostgREST's `merge-duplicates`
-      // cannot express that. RevenueCat retries and does not guarantee ordering,
-      // so an old CANCELLATION arriving after the RENEWAL that superseded it must
-      // not revoke a live subscription.
-      try {
-        // 1. Update, but only over a strictly older row.
-        const patch = await doFetch(
-          `${base}/rest/v1/subscriptions` +
-            `?user_id=eq.${encodeURIComponent(row.user_id)}` +
-            `&last_event_ms=lt.${row.last_event_ms}`,
-          {
-            method: 'PATCH',
-            headers: serviceHeaders({ prefer: 'return=representation' }),
-            body: JSON.stringify({ ...row, updated_at: new Date().toISOString() }),
-          },
-        );
-        if (patch.ok) {
-          const updated = (await patch.json()) as unknown[];
-          if (Array.isArray(updated) && updated.length > 0) return true;
-        } else {
-          warn(`supabase: subscription patch failed (${patch.status})`);
-          return false;
-        }
-
-        // 2. Nothing was updated: either there is no row yet, or the stored one is
-        // already newer. Try a plain insert - a 409 tells us which, without a read
-        // that another delivery could invalidate between check and write.
-        const insert = await doFetch(`${base}/rest/v1/subscriptions`, {
-          method: 'POST',
-          headers: serviceHeaders({ prefer: 'return=minimal' }),
-          body: JSON.stringify(row),
-        });
-        if (insert.status === 409) return false; // stored row is newer; nothing to do
-        if (!insert.ok) {
-          warn(`supabase: subscription insert failed (${insert.status})`);
-          return false;
-        }
-        return true;
-      } catch (error) {
-        warn(`supabase: subscription write threw (${String(error)})`);
-        return false;
       }
     },
   };

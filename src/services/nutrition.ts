@@ -8,12 +8,17 @@
  * as the expensive routes.
  */
 
-import { upstreamError } from '../lib/errors.js';
-import { HttpError } from '../lib/errors.js';
+import { countAi } from '../lib/ai-stats.js';
+import { upstreamError, HttpError } from '../lib/errors.js';
+import { DAY_TTL_SECONDS, dayKey } from '../lib/period.js';
+import type { Store } from '../lib/store.js';
 import { brandTokens } from './brand.js';
 import type { OffLookup } from './openfoodfacts.js';
 
 const FDC_SEARCH = 'https://api.nal.usda.gov/fdc/v1/foods/search';
+const USDA_TIMEOUT_MS = 8_000;
+const DEEPSEEK_NUTRITION_TIMEOUT_MS = 20_000;
+const DEFAULT_DEEPSEEK_NUTRITION_DAILY_CAP = 500;
 
 /**
  * USDA `nutrientId`s we care about (values are per 100 g). These are the stable
@@ -90,6 +95,11 @@ export interface NutritionLookup {
 export type NutritionSource = 'openfoodfacts' | 'usda' | 'deepseek';
 
 /** A lookup result plus the source that produced it, for ODbL attribution. */
+export interface SearchOptions {
+  /** Called when a null result means "couldn't check", so it must not be cached. */
+  onUnconfirmed?: () => void;
+}
+
 export interface SourcedNutrition {
   nutrition: FoodNutrition;
   source: NutritionSource;
@@ -171,7 +181,7 @@ export function createUsdaNutritionLookup(deps: { usdaApiKey: string }): Nutriti
 
       let response: Response;
       try {
-        response = await fetch(url);
+        response = await fetch(url, { signal: AbortSignal.timeout(USDA_TIMEOUT_MS) });
       } catch {
         throw upstreamError('Could not reach USDA. Please try again.');
       }
@@ -227,7 +237,7 @@ export function createDeepSeekNutritionLookup(deps: {
 
       const systemPrompt = `You are a food nutrition specialist. Given a food name, return the estimated nutrition values per 100g.
 
-Return JSON only, matching the exact schema provided.
+Return JSON only, with these numeric keys: caloriesPer100g, proteinPer100g, carbsPer100g, fatPer100g, fiberG, sugarsG, sodiumMg, potassiumMg, calciumMg, ironMg, magnesiumMg, zincMg, saturatedFatG, monounsaturatedFatG, polyunsaturatedFatG, cholesterolMg, vitaminCMg, vitaminARaeUg, vitaminDUg.
 
 RULES:
 1. Estimate realistic nutrition values per 100g for the given food.
@@ -239,38 +249,6 @@ RULES:
 7. Be precise - use reasonable decimal places.
 8. If you genuinely cannot estimate, return zeros but still attempt a reasonable guess.`;
 
-      const responseSchema = {
-        type: 'object',
-        properties: {
-          caloriesPer100g: { type: 'number' },
-          proteinPer100g: { type: 'number' },
-          carbsPer100g: { type: 'number' },
-          fatPer100g: { type: 'number' },
-          fiberG: { type: 'number' },
-          sugarsG: { type: 'number' },
-          sodiumMg: { type: 'number' },
-          potassiumMg: { type: 'number' },
-          calciumMg: { type: 'number' },
-          ironMg: { type: 'number' },
-          magnesiumMg: { type: 'number' },
-          zincMg: { type: 'number' },
-          saturatedFatG: { type: 'number' },
-          monounsaturatedFatG: { type: 'number' },
-          polyunsaturatedFatG: { type: 'number' },
-          cholesterolMg: { type: 'number' },
-          vitaminCMg: { type: 'number' },
-          vitaminARaeUg: { type: 'number' },
-          vitaminDUg: { type: 'number' },
-        },
-        required: [
-          'caloriesPer100g', 'proteinPer100g', 'carbsPer100g', 'fatPer100g',
-          'fiberG', 'sugarsG', 'sodiumMg', 'potassiumMg', 'calciumMg', 'ironMg',
-          'magnesiumMg', 'zincMg', 'saturatedFatG', 'monounsaturatedFatG',
-          'polyunsaturatedFatG', 'cholesterolMg', 'vitaminCMg', 'vitaminARaeUg',
-          'vitaminDUg',
-        ],
-      };
-
       let response: Response;
       try {
         response = await fetchImpl(endpoint, {
@@ -279,6 +257,7 @@ RULES:
             'Content-Type': 'application/json',
             Authorization: `Bearer ${deps.deepseekApiKey}`,
           },
+          signal: AbortSignal.timeout(DEEPSEEK_NUTRITION_TIMEOUT_MS),
           body: JSON.stringify({
             model: deps.deepseekModel,
             messages: [
@@ -381,11 +360,37 @@ export function createBrandFirstNutritionLookup(deps: {
   usda: NutritionLookup;
   off: OffLookup;
   deepseek?: NutritionLookup;
+  store?: Store;
+  deepseekDailyCap?: number;
 }): {
-  search(query: string): Promise<SourcedNutrition | null>;
+  search(query: string, options?: SearchOptions): Promise<SourcedNutrition | null>;
 } {
+  const deepseekDailyCap = deps.deepseekDailyCap ?? DEFAULT_DEEPSEEK_NUTRITION_DAILY_CAP;
+
+  async function tryDeepSeekFallback(
+    query: string,
+    options?: SearchOptions,
+  ): Promise<SourcedNutrition | null> {
+    // USDA failed, so without a model answer this "no result" is not a real miss.
+    const unconfirmed = () => {
+      options?.onUnconfirmed?.();
+      return null;
+    };
+    if (!deps.deepseek) return unconfirmed();
+    if (deps.store) {
+      const today = await deps.store.incrWithTtl(
+        `g:day:nutrition:deepseek:${dayKey(new Date())}`,
+        DAY_TTL_SECONDS,
+      );
+      if (today > deepseekDailyCap) return unconfirmed();
+      await countAi(deps.store, 'deepseek');
+    }
+    const deepseek = await deps.deepseek.search(query);
+    return deepseek ? { nutrition: deepseek, source: 'deepseek' } : unconfirmed();
+  }
+
   return {
-    async search(query: string): Promise<SourcedNutrition | null> {
+    async search(query: string, options?: SearchOptions): Promise<SourcedNutrition | null> {
       const clean = sanitizeQuery(query);
       if (!clean) {
         const usda = await deps.usda.search(query);
@@ -398,25 +403,31 @@ export function createBrandFirstNutritionLookup(deps: {
           const usda = await deps.usda.search(query);
           return usda ? { nutrition: usda, source: 'usda' } : null;
         } catch {
-          const deepseek = await deps.deepseek?.search(query);
-          return deepseek ? { nutrition: deepseek, source: 'deepseek' } : null;
+          return tryDeepSeekFallback(query, options);
         }
       }
 
       let branded: FoodNutrition | null = null;
+      let offUnavailable = false;
       try {
-        branded = await deps.off.search(query, { brandTokens: brands });
+        branded = await deps.off.search(query, {
+          brandTokens: brands,
+          onUnconfirmed: () => (offUnavailable = true),
+        });
       } catch {
         // OFF down doesn't fail the check - fall through to USDA below.
+        offUnavailable = true;
       }
       if (branded) return { nutrition: branded, source: 'openfoodfacts' };
 
+      // A generic value standing in for a brand OFF couldn't look up isn't
+      // worth keeping for everyone.
+      if (offUnavailable) options?.onUnconfirmed?.();
       try {
         const usda = await deps.usda.search(query);
         return usda ? { nutrition: usda, source: 'usda' } : null;
       } catch {
-        const deepseek = await deps.deepseek?.search(query);
-        return deepseek ? { nutrition: deepseek, source: 'deepseek' } : null;
+        return tryDeepSeekFallback(query, options);
       }
     },
   };

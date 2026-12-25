@@ -50,6 +50,7 @@ export function createApifyInstagramScraper(
         response = await fetchImpl(endpoint, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
+          signal: AbortSignal.timeout(45_000),
           body: JSON.stringify({
             directUrls: [url],
             resultsType: 'posts',

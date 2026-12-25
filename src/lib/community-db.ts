@@ -50,8 +50,8 @@ export interface BlockEntry {
   created_at: string;
 }
 
-/** Above this many blocked authors, feeds filter in memory instead of in the URL. */
-export const MAX_URL_EXCLUSIONS = 200;
+/** Above this many blocked authors, feeds filter in memory instead of in the URL (keeps URLs < 8 KB). */
+export const MAX_URL_EXCLUSIONS = 80;
 
 export interface PostRow {
   id: string;
@@ -96,12 +96,22 @@ export interface PostKind {
   author_hash: string;
 }
 
+/** Grouped counts returned by `community_board_counts` RPC. */
+export interface BoardCountsRow {
+  ideas: number;
+  planned: number;
+  shipped: number;
+  shippedFromCommunity: number;
+}
+
 export interface CommunityDb {
   /** False when no backend is configured; the route then answers 503. */
   readonly configured: boolean;
   listPosts(query: ListPostsQuery): Promise<PostRow[]>;
   /** Status and author of every visible post in `statuses` - just enough to count the board. */
   listPostKinds(query: Pick<ListPostsQuery, 'statuses' | 'excludeAuthors'>): Promise<PostKind[]>;
+  /** Grouped board totals via Postgres RPC, avoiding full table scans and 1000-row limits. */
+  boardCounts?(excludeAuthors: string[]): Promise<BoardCountsRow>;
   getPost(id: string): Promise<PostRow | null>;
   getComment(id: string): Promise<CommentRow | null>;
   /** Visible comments of a post (not hidden, not removed), oldest first. */
@@ -186,9 +196,12 @@ export function createSupabaseCommunityDb(
     ...extra,
   });
 
+  const COMMUNITY_DB_TIMEOUT_MS = 8_000;
+
   async function request<T>(path: string, init: RequestInit = {}, ok: number[] = []): Promise<T> {
     const response = await doFetch(`${base}/rest/v1/${path}`, {
       ...init,
+      signal: init.signal ?? AbortSignal.timeout(COMMUNITY_DB_TIMEOUT_MS),
       headers: headers((init.headers as Record<string, string>) ?? {}),
     });
     if (!response.ok && !ok.includes(response.status)) {
@@ -271,6 +284,48 @@ export function createSupabaseCommunityDb(
       if (!tooMany) return rows;
       const excluded = new Set(query.excludeAuthors);
       return rows.filter((row) => !excluded.has(row.author_hash));
+    },
+
+    async boardCounts(excludeAuthors) {
+      const response = await doFetch(`${base}/rest/v1/rpc/community_board_counts`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ p_excluded_authors: excludeAuthors }),
+        signal: AbortSignal.timeout(COMMUNITY_DB_TIMEOUT_MS),
+      });
+      if (response.status === 404) {
+        // Migration 008 not applied yet: fall back cleanly to listPostKinds.
+        const kinds = await this.listPostKinds({
+          statuses: ['open', 'planned', 'in_progress', 'shipped'],
+          excludeAuthors,
+        });
+        const shipped = kinds.filter((k) => k.status === 'shipped');
+        return {
+          ideas: kinds.filter((k) => k.status === 'open').length,
+          planned: kinds.filter((k) => k.status === 'planned' || k.status === 'in_progress').length,
+          shipped: shipped.length,
+          shippedFromCommunity: shipped.filter((k) => k.author_hash !== TEAM_AUTHOR_HASH).length,
+        };
+      }
+      if (!response.ok) {
+        throw new Error(`community db: POST rpc/community_board_counts -> ${response.status}`);
+      }
+      const rows = (await response.json()) as { status: string; total: number; community: number }[];
+      let ideas = 0;
+      let planned = 0;
+      let shipped = 0;
+      let shippedFromCommunity = 0;
+      for (const row of Array.isArray(rows) ? rows : []) {
+        const total = Number(row.total) || 0;
+        const community = Number(row.community) || 0;
+        if (row.status === 'open') ideas += total;
+        else if (row.status === 'planned' || row.status === 'in_progress') planned += total;
+        else if (row.status === 'shipped') {
+          shipped += total;
+          shippedFromCommunity += community;
+        }
+      }
+      return { ideas, planned, shipped, shippedFromCommunity };
     },
 
     async getPost(id) {
@@ -356,6 +411,7 @@ export function createSupabaseCommunityDb(
         method: 'POST',
         headers: headers({ prefer: 'return=minimal' }),
         body: JSON.stringify(row),
+        signal: AbortSignal.timeout(COMMUNITY_DB_TIMEOUT_MS),
       });
       // 409 = the unique (target, reporter) constraint: already reported.
       if (response.status === 409) return 'duplicate';
@@ -417,6 +473,21 @@ export function createSupabaseCommunityDb(
     },
 
     async claimBlocks(hash, userId) {
+      const rpc = await doFetch(`${base}/rest/v1/rpc/claim_community_blocks`, {
+        method: 'POST',
+        headers: headers(),
+        body: JSON.stringify({ p_blocker_hash: hash, p_user_id: userId }),
+        signal: AbortSignal.timeout(COMMUNITY_DB_TIMEOUT_MS),
+      });
+      if (rpc.ok) {
+        const moved = (await rpc.json()) as unknown;
+        return typeof moved === 'number' && Number.isFinite(moved) ? moved : 0;
+      }
+      if (rpc.status !== 404) {
+        throw new Error(`community db: POST rpc/claim_community_blocks -> ${rpc.status}`);
+      }
+
+      // Migration 008 not applied yet: fall back to multi-step claim.
       const rows = await request<{ blocked_hash: string; blocked_name: string | null; created_at: string }[]>(
         `community_blocks?select=blocked_hash,blocked_name,created_at&blocker_hash=eq.${enc(hash)}&limit=1000`,
       );
@@ -426,8 +497,6 @@ export function createSupabaseCommunityDb(
         headers: { prefer: 'resolution=ignore-duplicates,return=minimal' },
         body: JSON.stringify(rows.map((row) => ({ user_id: userId, ...row }))),
       });
-      // Off the device once they're on the account, so an unblock on another
-      // phone can't be undone by a stale copy left here.
       await request(`community_blocks?blocker_hash=eq.${enc(hash)}`, {
         method: 'DELETE',
         headers: { prefer: 'return=minimal' },
@@ -542,6 +611,23 @@ export function createMemoryCommunityDb(options: { seed?: SeedPost[] } = {}): Co
       return [...posts.values()]
         .filter((p) => query.statuses.includes(p.status) && !p.hidden && !query.excludeAuthors.includes(p.author_hash))
         .map((p) => ({ status: p.status, author_hash: p.author_hash }));
+    },
+
+    async boardCounts(excludeAuthors) {
+      let ideas = 0;
+      let planned = 0;
+      let shipped = 0;
+      let shippedFromCommunity = 0;
+      for (const p of posts.values()) {
+        if (p.hidden || p.status === 'removed' || excludeAuthors.includes(p.author_hash)) continue;
+        if (p.status === 'open') ideas++;
+        else if (p.status === 'planned' || p.status === 'in_progress') planned++;
+        else if (p.status === 'shipped') {
+          shipped++;
+          if (p.author_hash !== TEAM_AUTHOR_HASH) shippedFromCommunity++;
+        }
+      }
+      return { ideas, planned, shipped, shippedFromCommunity };
     },
 
     async getPost(id) {

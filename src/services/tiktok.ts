@@ -42,6 +42,32 @@ export interface TikTokScraper {
   scrape(url: string): Promise<ScrapedPost>;
 }
 
+const APIFY_TIMEOUT_MS = 45_000;
+const SUBTITLE_TIMEOUT_MS = 10_000;
+const MAX_SUBTITLE_BYTES = 256 * 1024;
+
+async function readCappedText(res: Response, maxBytes: number): Promise<string> {
+  const declared = Number(res.headers?.get('content-length') ?? '0');
+  if (Number.isFinite(declared) && declared > maxBytes) return '';
+  if (!res.body) return (await res.text()).slice(0, maxBytes);
+
+  const reader = res.body.getReader();
+  const decoder = new TextDecoder();
+  let received = 0;
+  let text = '';
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    received += value.byteLength;
+    text += decoder.decode(value, { stream: true });
+    if (received >= maxBytes) {
+      await reader.cancel().catch(() => {});
+      break;
+    }
+  }
+  return text + decoder.decode();
+}
+
 /** Strips WebVTT/SRT markup down to the spoken lines, de-duplicating repeats. */
 export function subtitlesToPlainText(vtt: string): string {
   const lines = vtt.split(/\r?\n/);
@@ -91,9 +117,9 @@ export function createApifyTikTokScraper(
     const link = pickSubtitleLink(item.videoMeta?.subtitleLinks);
     if (!link) return '';
     try {
-      const res = await fetchImpl(link);
+      const res = await fetchImpl(link, { signal: AbortSignal.timeout(SUBTITLE_TIMEOUT_MS) });
       if (!res.ok) return '';
-      return subtitlesToPlainText(await res.text());
+      return subtitlesToPlainText(await readCappedText(res, MAX_SUBTITLE_BYTES));
     } catch {
       // A missing transcript is not fatal — we can still parse the caption.
       return '';
@@ -111,6 +137,7 @@ export function createApifyTikTokScraper(
         response = await fetchImpl(endpoint, {
           method: 'POST',
           headers: { 'content-type': 'application/json' },
+          signal: AbortSignal.timeout(APIFY_TIMEOUT_MS),
           body: JSON.stringify({
             postURLs: [url],
             resultsPerPage: 1,
@@ -150,8 +177,9 @@ export function createApifyTikTokScraper(
       if (transcript) parts.push(`Video transcript:\n${transcript}`);
       const combined = parts.join('\n\n').trim();
 
-      // Extract video URL for potential video-understanding fallback.
-      const videoUrl = item.videoMeta?.downloadAddr ?? item.webVideoUrl ?? undefined;
+      // Extract direct video URL for potential video-understanding fallback.
+      // Never fall back to `webVideoUrl`, which is an HTML page, not a video file.
+      const videoUrl = item.videoMeta?.downloadAddr ?? undefined;
 
       // Only reject if there's no text AND no video URL to fall back on.
       // When video URL is available, the video fallback can still analyze it.

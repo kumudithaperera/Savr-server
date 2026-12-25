@@ -9,7 +9,7 @@ function fakeSupabase(outcome: 'deleted' | 'unauthorized' | 'failed'): Supabase 
     canWrite: true,
     subscriptionForToken: vi.fn(async () => null),
     recordEvent: vi.fn(async () => 'recorded' as const),
-    applySubscription: vi.fn(async () => true),
+    applySubscription: vi.fn(async () => 'applied' as const),
     deleteUserForToken: vi.fn(async () => outcome),
     userIdForToken: vi.fn(async () => null),
   };

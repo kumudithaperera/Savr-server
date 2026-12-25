@@ -54,9 +54,9 @@ function fakeSupabase(): Supabase & {
     },
     async applySubscription(row) {
       const existing = rows.get(row.user_id);
-      if (existing && existing.last_event_ms >= row.last_event_ms) return false;
+      if (existing && existing.last_event_ms > row.last_event_ms) return 'superseded';
       rows.set(row.user_id, row);
-      return true;
+      return 'applied';
     },
   };
 }

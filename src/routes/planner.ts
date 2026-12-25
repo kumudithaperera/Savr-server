@@ -106,7 +106,14 @@ export function registerPlannerRoutes(app: FastifyInstance, deps: PlannerOptions
     const [web, posts] = await Promise.all([
       discoverDb.configured ? discoverDb.plannerSearch(filters, limit) : Promise.resolve([]),
       recipeFeedDb.configured
-        ? recipeFeedDb.list({ filters, sort: 'popular', offset: 0, limit, excludeAuthors: [me, ...blocked] })
+        ? recipeFeedDb.list({
+            filters,
+            sort: 'popular',
+            offset: 0,
+            limit,
+            excludeAuthors: [me, ...blocked],
+            includeRecipe: true,
+          })
         : Promise.resolve([]),
     ]);
 

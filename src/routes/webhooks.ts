@@ -10,28 +10,21 @@
  *
  *  1. **It authenticates.** RevenueCat sends a value we choose in its
  *     `Authorization` header; anything else is rejected 401, compared in constant
- *     time. Unlike the app-key guardrail - which fails *open* on purpose, because
- *     a missing key there only costs us scraping budget - this fails **closed**
- *     when `REVENUECAT_WEBHOOK_SECRET` is unset. An unauthenticated route whose
- *     whole job is to decide who has paid is a "give me Plus" button.
- *  2. **It is idempotent.** Every event id is inserted into `revenuecat_events`,
- *     whose primary key rejects a redelivery. RevenueCat retries on any non-2xx,
- *     so this is not theoretical.
+ *     time. Fails **closed** when `REVENUECAT_WEBHOOK_SECRET` is unset.
+ *  2. **It is atomic and idempotent.** Every event id is inserted into
+ *     `revenuecat_events` and applied to `subscriptions` in one Postgres
+ *     transaction (`process_revenuecat_event`), so a transient DB error rolls
+ *     back both and returns 500 for RevenueCat to retry instead of permanently
+ *     dropping the purchase.
  *  3. **It ignores stale events.** Delivery is not ordered, so the subscription
- *     write only applies over a strictly older `event_timestamp_ms` (see
- *     `lib/supabase.ts`). A CANCELLATION overtaking the RENEWAL that superseded
- *     it must not revoke a live subscription.
- *
- * Response discipline: 2xx means "we're done with this event, stop retrying".
- * Anything we genuinely failed to store returns 500 so RevenueCat retries; an
- * event we understood and deliberately ignored returns 200.
+ *     write only applies when `last_event_ms >= stored`.
  */
 
 import { timingSafeEqual } from 'node:crypto';
 
 import type { FastifyInstance } from 'fastify';
 
-import type { Supabase, SubscriptionWrite } from '../lib/supabase.js';
+import type { EventWrite, Supabase, SubscriptionWrite } from '../lib/supabase.js';
 
 /** Path is exact-matched by the guardrail's exemption - keep the two in step. */
 export const REVENUECAT_WEBHOOK_PATH = '/webhooks/revenuecat';
@@ -60,15 +53,8 @@ interface RevenueCatEvent {
   environment?: unknown;
 }
 
-/**
- * Constant-time comparison, same reasoning as `lib/guardrail.ts`: `!==` leaks the
- * matching prefix through timing, which is enough to recover a secret byte by
- * byte. Length is compared first because `timingSafeEqual` throws on a mismatch.
- */
 function secretMatches(provided: unknown, expected: string): boolean {
   if (typeof provided !== 'string') return false;
-  // RevenueCat sends the header value verbatim, but a "Bearer " prefix typed into
-  // the dashboard is an easy mistake to make and an awful one to debug.
   const value = provided.replace(/^Bearer\s+/i, '');
   const a = Buffer.from(value);
   const b = Buffer.from(expected);
@@ -79,16 +65,6 @@ const str = (value: unknown): string | null => (typeof value === 'string' && val
 const num = (value: unknown): number | null =>
   typeof value === 'number' && Number.isFinite(value) ? value : null;
 
-/**
- * A Supabase user id, or null.
- *
- * The app calls `Purchases.logIn()` with the Supabase user id on sign-in, so a
- * subscriber's `app_user_id` is a UUID. Anything else is RevenueCat's own
- * anonymous id (`$RCAnonymousID:…`) for someone who bought before signing in -
- * there is no account to attach it to yet, and the app reconciles it by aliasing
- * on their next sign-in. The shape check also keeps a hostile value from being
- * interpolated into a PostgREST filter.
- */
 const UUID = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
 function supabaseUserId(event: RevenueCatEvent): string | null {
   for (const candidate of [event.app_user_id, event.original_app_user_id]) {
@@ -98,7 +74,6 @@ function supabaseUserId(event: RevenueCatEvent): string | null {
   return null;
 }
 
-/** Whether this event mentions the Plus entitlement at all. */
 function grantsPlus(event: RevenueCatEvent, entitlementId: string): boolean {
   const ids = Array.isArray(event.entitlement_ids)
     ? event.entitlement_ids.filter((id): id is string => typeof id === 'string')
@@ -107,15 +82,7 @@ function grantsPlus(event: RevenueCatEvent, entitlementId: string): boolean {
   return ids.includes(entitlementId) || single === entitlementId;
 }
 
-/**
- * Event types that end access immediately, regardless of the expiry on the event.
- *
- * `CANCELLATION` is deliberately **not** here: cancelling turns off auto-renewal
- * but the subscriber keeps what they paid for until the period ends. Revoking on
- * cancellation would take Plus away from someone who is still owed it.
- */
 const REVOKING_TYPES = new Set(['EXPIRATION', 'SUBSCRIPTION_PAUSED', 'TRANSFER']);
-/** Types after which auto-renewal is off, even though access may continue. */
 const NON_RENEWING_TYPES = new Set(['CANCELLATION', 'EXPIRATION', 'SUBSCRIPTION_PAUSED']);
 
 export function registerRevenueCatWebhook(app: FastifyInstance, options: WebhookOptions): void {
@@ -123,8 +90,6 @@ export function registerRevenueCatWebhook(app: FastifyInstance, options: Webhook
 
   app.post<{ Body: { event?: RevenueCatEvent } }>(REVENUECAT_WEBHOOK_PATH, async (request, reply) => {
     if (!webhookSecret) {
-      // Fail closed. A deploy that forgot the secret should look broken in the
-      // RevenueCat dashboard's delivery log, not quietly accept anything.
       request.log.error('revenuecat webhook: REVENUECAT_WEBHOOK_SECRET is unset, rejecting');
       return reply.status(401).send({ code: 'unauthorized' });
     }
@@ -142,7 +107,6 @@ export function registerRevenueCatWebhook(app: FastifyInstance, options: Webhook
     const type = str(event.type) ?? 'UNKNOWN';
     const eventMs = num(event.event_timestamp_ms) ?? Date.now();
     if (!id) {
-      // No id means no idempotency key, so there is no safe way to apply it.
       request.log.warn({ type }, 'revenuecat webhook: event without an id');
       return reply.status(400).send({ code: 'bad_request' });
     }
@@ -152,78 +116,119 @@ export function registerRevenueCatWebhook(app: FastifyInstance, options: Webhook
       return reply.status(500).send({ code: 'not_configured' });
     }
 
-    // Log first: the event is recorded whether or not it changes an entitlement,
-    // so there is an audit trail for the one system that decides who has paid.
-    // Only the type and id are logged to our own logger - the body can carry
-    // store receipts and is kept in Postgres, not in Render's log stream.
-    const outcome = await supabase.recordEvent({
+    const eventWrite: EventWrite = {
       id,
       type,
       app_user_id: str(event.app_user_id),
       event_timestamp_ms: eventMs,
       payload: request.body,
-    });
+    };
 
+    // Determine whether this event modifies a subscription row before touching the DB,
+    // so both the event log and the subscription write can commit in ONE atomic RPC.
+    let skipReason: 'test_event' | 'other_entitlement' | 'anonymous_user' | null = null;
+    let row: SubscriptionWrite | null = null;
+
+    if (type === 'TEST') {
+      skipReason = 'test_event';
+    } else if (!grantsPlus(event, entitlementId)) {
+      skipReason = 'other_entitlement';
+    } else {
+      const userId = supabaseUserId(event);
+      if (!userId) {
+        skipReason = 'anonymous_user';
+      } else {
+        const expirationMs = num(event.expiration_at_ms);
+        const revoked = REVOKING_TYPES.has(type);
+        const stillEntitled = !revoked && (expirationMs == null || expirationMs > Date.now());
+        row = {
+          user_id: userId,
+          plan: stillEntitled ? 'plus' : 'free',
+          entitlement_id: entitlementId,
+          store: str(event.store),
+          product_id: str(event.product_id),
+          period_type: str(event.period_type),
+          expires_at: expirationMs == null ? null : new Date(expirationMs).toISOString(),
+          will_renew: stillEntitled && !NON_RENEWING_TYPES.has(type),
+          last_event_ms: eventMs,
+          last_event_type: type,
+        };
+      }
+    }
+
+    if (supabase.processRevenueCatEvent) {
+      const outcome = await supabase.processRevenueCatEvent(eventWrite, row);
+      if (outcome === 'duplicate') {
+        request.log.info({ id, type }, 'revenuecat webhook: duplicate delivery ignored');
+        return { status: 'duplicate' };
+      }
+      if (outcome === 'failed') {
+        request.log.error({ id, type }, 'revenuecat webhook: database transaction failed');
+        return reply.status(500).send({ code: 'store_failed' });
+      }
+      if (skipReason) {
+        if (skipReason === 'other_entitlement') {
+          request.log.info({ id, type }, 'revenuecat webhook: event is not for the Plus entitlement');
+        } else if (skipReason === 'anonymous_user') {
+          request.log.info(
+            { id, type, appUserId: str(event.app_user_id) },
+            'revenuecat webhook: no Supabase user on this event, entitlement not applied',
+          );
+        }
+        return { status: 'ok', applied: false, reason: skipReason };
+      }
+      const applied = outcome === 'applied';
+      request.log.info(
+        { id, type, plan: row!.plan, applied },
+        applied
+          ? 'revenuecat webhook: subscription updated'
+          : 'revenuecat webhook: superseded by a newer event, not applied',
+      );
+      return { status: 'ok', applied };
+    }
+
+    // Fallback path (e.g. unit-test mocks without processRevenueCatEvent):
+    // Apply subscription before committing idempotency? In fallback mode we
+    // check `applySubscription` outcome and return 500 on `'failed'` so
+    // RevenueCat retries rather than silently dropping a purchase.
+    const outcome = await supabase.recordEvent(eventWrite);
     if (outcome === 'duplicate') {
       request.log.info({ id, type }, 'revenuecat webhook: duplicate delivery ignored');
       return { status: 'duplicate' };
     }
     if (outcome === 'failed') {
-      // Couldn't even record it - ask for a retry rather than silently dropping
-      // a purchase.
       request.log.error({ id, type }, 'revenuecat webhook: could not record event');
       return reply.status(500).send({ code: 'store_failed' });
     }
 
-    // RevenueCat's dashboard "send test event" button, and events for entitlements
-    // we don't sell. Understood and deliberately ignored - 200 so it stops.
-    if (type === 'TEST') return { status: 'ok', applied: false, reason: 'test_event' };
-    if (!grantsPlus(event, entitlementId)) {
-      request.log.info({ id, type }, 'revenuecat webhook: event is not for the Plus entitlement');
-      return { status: 'ok', applied: false, reason: 'other_entitlement' };
+    if (skipReason) {
+      if (skipReason === 'other_entitlement') {
+        request.log.info({ id, type }, 'revenuecat webhook: event is not for the Plus entitlement');
+      } else if (skipReason === 'anonymous_user') {
+        request.log.info(
+          { id, type, appUserId: str(event.app_user_id) },
+          'revenuecat webhook: no Supabase user on this event, entitlement not applied',
+        );
+      }
+      return { status: 'ok', applied: false, reason: skipReason };
     }
 
-    const userId = supabaseUserId(event);
-    if (!userId) {
-      // An anonymous RevenueCat id: bought before signing in. Nothing to attach it
-      // to yet; the app aliases the purchase onto the account at next sign-in and
-      // RevenueCat re-sends the state then. Recorded above, so it isn't lost.
-      request.log.info(
-        { id, type, appUserId: str(event.app_user_id) },
-        'revenuecat webhook: no Supabase user on this event, entitlement not applied',
-      );
-      return { status: 'ok', applied: false, reason: 'anonymous_user' };
+    const applyOutcome = await supabase.applySubscription(row!);
+    if (applyOutcome === 'failed') {
+      request.log.error({ id, type, userId: row!.user_id }, 'revenuecat webhook: subscription write failed');
+      return reply.status(500).send({ code: 'store_failed' });
+    }
+    if (applyOutcome === 'applied') {
+      await supabase.invalidateEntitlement?.(row!.user_id);
     }
 
-    const expirationMs = num(event.expiration_at_ms);
-    const revoked = REVOKING_TYPES.has(type);
-    // Expiry decides access; the event type only forces it off early. A null
-    // expiry is a lifetime/promotional entitlement, which is active, not expired.
-    const stillEntitled = !revoked && (expirationMs == null || expirationMs > Date.now());
-
-    const row: SubscriptionWrite = {
-      user_id: userId,
-      plan: stillEntitled ? 'plus' : 'free',
-      entitlement_id: entitlementId,
-      store: str(event.store),
-      product_id: str(event.product_id),
-      period_type: str(event.period_type),
-      expires_at: expirationMs == null ? null : new Date(expirationMs).toISOString(),
-      will_renew: stillEntitled && !NON_RENEWING_TYPES.has(type),
-      last_event_ms: eventMs,
-      last_event_type: type,
-    };
-
-    const applied = await supabase.applySubscription(row);
+    const applied = applyOutcome === 'applied';
     request.log.info(
-      { id, type, plan: row.plan, applied },
+      { id, type, plan: row!.plan, applied },
       applied
         ? 'revenuecat webhook: subscription updated'
         : 'revenuecat webhook: superseded by a newer event, not applied',
     );
-
-    // `applied: false` here means a newer event already won, which is a correct
-    // outcome - a retry would change nothing, so this is still a 200.
     return { status: 'ok', applied };
   });
 }

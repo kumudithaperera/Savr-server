@@ -7,15 +7,19 @@
  * to an in-memory map, which keeps local dev and the test suite working with no
  * account and no network.
  *
- * Every method **fails open**: a store outage logs a warning and behaves like a
- * cache miss rather than blocking extraction. Counters and claims are the
- * exception - they fall back to a process-local map instead of returning "no
- * usage", so an Upstash outage degrades the per-IP rate limit, the quotas and
- * the global AI ceiling to per-instance counting rather than switching all of
- * them off at once. The backstop against runaway spend is still the
+ * Every method **fails open**: a store outage logs a warning and falls back to
+ * the process-local map so counters, claims, and reads of fallback-recorded
+ * state keep holding per instance through an outage instead of switching
+ * quotas/lockouts off at once. The backstop against runaway spend is still the
  * vendor-side spend cap (Apify account limit, Gemini quota), which cannot fail
  * open. See `server/README.md`.
  */
+
+export interface StoreEntry {
+  key: string;
+  value: unknown;
+  ttlSeconds?: number;
+}
 
 export interface Store {
   /**
@@ -32,14 +36,28 @@ export interface Store {
    * holding per instance through an outage.
    */
   incrWithTtl(key: string, ttlSeconds: number): Promise<number>;
+  /**
+   * Atomically increments `key` by `by` and sets `ttlSeconds` on first write.
+   * Implemented via `INCRBY` on Upstash so batch increments cost one round trip.
+   */
+  incrByWithTtl?(key: string, by: number, ttlSeconds: number): Promise<number>;
+  /**
+   * Atomically decrements `key`, clamped at 0 so a refund never drives a quota
+   * counter negative.
+   */
+  decrClamped?(key: string): Promise<number>;
   /** Reads and parses a JSON value, or null when missing/unreadable. */
   getJson<T>(key: string): Promise<T | null>;
+  /** Reads and parses multiple JSON values in a single batched round trip. */
+  mgetJson?<T>(keys: string[]): Promise<(T | null)[]>;
   /**
    * Stores a JSON value, expiring after `ttlSeconds`. Omit the TTL for a value
    * that must outlive every window (redeem-code claims). Best-effort; failures
    * are swallowed.
    */
   setJson(key: string, value: unknown, ttlSeconds?: number): Promise<void>;
+  /** Stores multiple JSON values in a single batched round trip. */
+  msetJson?(entries: StoreEntry[]): Promise<void>;
   /**
    * Writes `value` only when `key` is absent, returning whether this caller won
    * the write. Backed by `SET ... NX`, so it is atomic: two devices redeeming
@@ -48,9 +66,7 @@ export interface Store {
    *
    * Fails **open** like everything else here, but onto the process-local
    * fallback rather than a blanket `true`: during an outage a code can still be
-   * claimed once per instance, instead of any number of times. The alternative
-   * is refusing every legitimate redemption during an outage. See
-   * `server/README.md`.
+   * claimed once per instance, instead of any number of times.
    */
   setJsonIfAbsent(key: string, value: unknown, ttlSeconds?: number): Promise<boolean>;
   /**
@@ -76,73 +92,152 @@ interface Entry {
   expiresAt: number;
 }
 
-/**
- * Process-local stand-in for Redis. Values are evicted lazily on read plus a
- * cheap sweep once the map grows, so a long-running dev server can't leak.
- */
-function createMemoryStore(): Store {
-  const entries = new Map<string, Entry>();
+/** Max keys held in the in-memory store before LRU eviction kicks in. */
+export const MEMORY_STORE_MAX_ENTRIES = 10_000;
+/** Minimum interval between full expiration sweeps. */
+const SWEEP_INTERVAL_MS = 30_000;
 
-  function read(key: string, now: number): string | null {
+/**
+ * Process-local stand-in for Redis. Bounded by `MEMORY_STORE_MAX_ENTRIES` with
+ * LRU eviction and throttled expiration sweeps so writes never pay O(N) on
+ * every call and long-running processes can't leak.
+ */
+function createMemoryStore(maxEntries = MEMORY_STORE_MAX_ENTRIES): Store {
+  const entries = new Map<string, Entry>();
+  let lastSweepAt = 0;
+
+  function touch(key: string, entry: Entry): void {
+    // Re-insert so Map iteration order tracks recency (oldest first).
+    entries.delete(key);
+    entries.set(key, entry);
+  }
+
+  function evictIfNeeded(): void {
+    while (entries.size > maxEntries) {
+      const oldest = entries.keys().next().value;
+      if (oldest === undefined) break;
+      entries.delete(oldest);
+    }
+  }
+
+  function read(key: string, now: number): Entry | null {
     const entry = entries.get(key);
     if (!entry) return null;
     if (now >= entry.expiresAt) {
       entries.delete(key);
       return null;
     }
-    return entry.value;
+    touch(key, entry);
+    return entry;
   }
 
   function sweep(now: number): void {
     if (entries.size < 1000) return;
+    if (now - lastSweepAt < SWEEP_INTERVAL_MS) return;
+    lastSweepAt = now;
     for (const [key, entry] of entries) {
       if (now >= entry.expiresAt) entries.delete(key);
     }
   }
 
-  return {
+  function write(key: string, entry: Entry, now: number): void {
+    sweep(now);
+    touch(key, entry);
+    evictIfNeeded();
+  }
+
+  const store: Store = {
     kind: 'memory',
     async incrWithTtl(key, ttlSeconds) {
+      return store.incrByWithTtl!(key, 1, ttlSeconds);
+    },
+    async incrByWithTtl(key, by, ttlSeconds) {
       const now = Date.now();
-      sweep(now);
-      const current = read(key, now) == null ? undefined : entries.get(key);
-      const next = (current ? Number(current.value) : 0) + 1;
-      entries.set(key, {
-        value: String(next),
-        // Keep the original expiry once the key exists, matching EXPIRE ... NX.
-        expiresAt: current ? current.expiresAt : now + ttlSeconds * 1000,
-      });
+      const current = read(key, now);
+      const next = (current ? Number(current.value) : 0) + by;
+      write(
+        key,
+        {
+          value: String(next),
+          // Keep the original expiry once the key exists, matching EXPIRE ... NX.
+          expiresAt: current ? current.expiresAt : now + ttlSeconds * 1000,
+        },
+        now,
+      );
+      return next;
+    },
+    async decrClamped(key) {
+      const now = Date.now();
+      const current = read(key, now);
+      if (!current) return 0;
+      const next = Math.max(0, Number(current.value) - 1);
+      write(key, { value: String(next), expiresAt: current.expiresAt }, now);
       return next;
     },
     async getJson<T>(key: string) {
-      const raw = read(key, Date.now());
-      if (raw == null) return null;
+      const entry = read(key, Date.now());
+      if (!entry) return null;
       try {
-        return JSON.parse(raw) as T;
+        return JSON.parse(entry.value) as T;
       } catch {
         return null;
       }
     },
-    async setJson(key, value, ttlSeconds) {
-      entries.set(key, {
-        value: JSON.stringify(value),
-        expiresAt: ttlSeconds == null ? Infinity : Date.now() + ttlSeconds * 1000,
+    async mgetJson<T>(keys: string[]) {
+      const now = Date.now();
+      return keys.map((key) => {
+        const entry = read(key, now);
+        if (!entry) return null;
+        try {
+          return JSON.parse(entry.value) as T;
+        } catch {
+          return null;
+        }
       });
+    },
+    async setJson(key, value, ttlSeconds) {
+      const now = Date.now();
+      write(
+        key,
+        {
+          value: JSON.stringify(value),
+          expiresAt: ttlSeconds == null ? Infinity : now + ttlSeconds * 1000,
+        },
+        now,
+      );
+    },
+    async msetJson(list) {
+      const now = Date.now();
+      for (const { key, value, ttlSeconds } of list) {
+        write(
+          key,
+          {
+            value: JSON.stringify(value),
+            expiresAt: ttlSeconds == null ? Infinity : now + ttlSeconds * 1000,
+          },
+          now,
+        );
+      }
     },
     async setJsonIfAbsent(key, value, ttlSeconds) {
       const now = Date.now();
-      sweep(now);
       if (read(key, now) != null) return false;
-      entries.set(key, {
-        value: JSON.stringify(value),
-        expiresAt: ttlSeconds == null ? Infinity : now + ttlSeconds * 1000,
-      });
+      write(
+        key,
+        {
+          value: JSON.stringify(value),
+          expiresAt: ttlSeconds == null ? Infinity : now + ttlSeconds * 1000,
+        },
+        now,
+      );
       return true;
     },
     async del(key) {
       entries.delete(key);
     },
   };
+
+  return store;
 }
 
 // --- Upstash REST ---------------------------------------------------------
@@ -150,6 +245,15 @@ function createMemoryStore(): Store {
 interface UpstashResult {
   result?: unknown;
   error?: string;
+}
+
+function parseJsonOrNull<T>(raw: unknown): T | null {
+  if (typeof raw !== 'string') return null;
+  try {
+    return JSON.parse(raw) as T;
+  } catch {
+    return null;
+  }
 }
 
 function createUpstashStore(config: StoreConfig, warn: Warn): Store {
@@ -175,14 +279,18 @@ function createUpstashStore(config: StoreConfig, warn: Warn): Store {
     return (await response.json()) as UpstashResult[];
   }
 
-  return {
+  const store: Store = {
     kind: 'upstash',
     async incrWithTtl(key, ttlSeconds) {
+      return store.incrByWithTtl!(key, 1, ttlSeconds);
+    },
+    async incrByWithTtl(key, by, ttlSeconds) {
       try {
         // EXPIRE ... NX only sets the TTL when the key has none, so the window
         // expires a fixed time after the *first* increment rather than sliding.
+        const cmd: (string | number)[] = by === 1 ? ['INCR', key] : ['INCRBY', key, by];
         const [incr, expire] = await pipeline([
-          ['INCR', key],
+          cmd,
           ['EXPIRE', key, ttlSeconds, 'NX'],
         ]);
         const count = Number(incr?.result);
@@ -190,23 +298,48 @@ function createUpstashStore(config: StoreConfig, warn: Warn): Store {
         // it's rejected, fall back to a plain EXPIRE on the first increment only
         // — without this a rejected NX would leave the key with no TTL at all,
         // so counters would never reset and old windows would accumulate.
-        if (expire?.error && count === 1) {
+        if (expire?.error && count === by) {
           await pipeline([['EXPIRE', key, ttlSeconds]]);
         }
         return Number.isFinite(count) ? count : 0;
       } catch (err) {
         warn(`[store] INCR ${key} failed, counting in-process: ${(err as Error).message}`);
-        return fallback.incrWithTtl(key, ttlSeconds);
+        return fallback.incrByWithTtl!(key, by, ttlSeconds);
+      }
+    },
+    async decrClamped(key) {
+      try {
+        const [decr] = await pipeline([['DECR', key]]);
+        const count = Number(decr?.result);
+        if (!Number.isFinite(count)) return 0;
+        if (count < 0) {
+          await pipeline([['DEL', key]]);
+          return 0;
+        }
+        return count;
+      } catch (err) {
+        warn(`[store] DECR ${key} failed, clamping in-process: ${(err as Error).message}`);
+        return fallback.decrClamped!(key);
       }
     },
     async getJson<T>(key: string) {
       try {
         const [get] = await pipeline([['GET', key]]);
-        if (typeof get?.result !== 'string') return null;
-        return JSON.parse(get.result) as T;
+        return parseJsonOrNull<T>(get?.result);
       } catch (err) {
-        warn(`[store] GET ${key} failed, treating as a miss: ${(err as Error).message}`);
-        return null;
+        warn(`[store] GET ${key} failed, checking in-process fallback: ${(err as Error).message}`);
+        return fallback.getJson<T>(key);
+      }
+    },
+    async mgetJson<T>(keys: string[]) {
+      if (keys.length === 0) return [];
+      try {
+        const [mget] = await pipeline([['MGET', ...keys]]);
+        if (!Array.isArray(mget?.result)) return keys.map(() => null);
+        return mget.result.map((raw) => parseJsonOrNull<T>(raw));
+      } catch (err) {
+        warn(`[store] MGET (${keys.length} keys) failed, checking in-process fallback: ${(err as Error).message}`);
+        return fallback.mgetJson!<T>(keys);
       }
     },
     async setJson(key, value, ttlSeconds) {
@@ -216,6 +349,19 @@ function createUpstashStore(config: StoreConfig, warn: Warn): Store {
         await pipeline([command]);
       } catch (err) {
         warn(`[store] SET ${key} failed, continuing without caching: ${(err as Error).message}`);
+      }
+    },
+    async msetJson(list) {
+      if (list.length === 0) return;
+      try {
+        const commands = list.map(({ key, value, ttlSeconds }) => {
+          const command: (string | number)[] = ['SET', key, JSON.stringify(value)];
+          if (ttlSeconds != null) command.push('EX', ttlSeconds);
+          return command;
+        });
+        await pipeline(commands);
+      } catch (err) {
+        warn(`[store] MSET (${list.length} keys) failed, continuing without caching: ${(err as Error).message}`);
       }
     },
     async setJsonIfAbsent(key, value, ttlSeconds) {
@@ -240,6 +386,8 @@ function createUpstashStore(config: StoreConfig, warn: Warn): Store {
       }
     },
   };
+
+  return store;
 }
 
 /**

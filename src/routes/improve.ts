@@ -31,6 +31,15 @@ interface ImproveDeps {
  */
 export const DEFAULT_DEVICE_DAILY_IMPROVE_LIMIT = 40;
 
+export const IMPROVE_LIMITS = {
+  titleMax: 200,
+  ingredientsMax: 80,
+  ingredientMax: 300,
+  stepsMax: 60,
+  stepMax: 1500,
+  paramMax: 200,
+} as const;
+
 type ImproveMode =
   | 'substitutes'
   | 'healthier'
@@ -67,6 +76,21 @@ function assertRecipeInput(value: unknown): RecipeInput {
   if (!title || ingredients.length === 0) {
     throw unprocessable('The recipe needs a title and at least one ingredient.');
   }
+  if (title.length > IMPROVE_LIMITS.titleMax) {
+    throw unprocessable(`Recipe title must be at most ${IMPROVE_LIMITS.titleMax} characters.`);
+  }
+  if (ingredients.length > IMPROVE_LIMITS.ingredientsMax) {
+    throw unprocessable(`A recipe can have at most ${IMPROVE_LIMITS.ingredientsMax} ingredients.`);
+  }
+  if (ingredients.some((i) => i.length > IMPROVE_LIMITS.ingredientMax)) {
+    throw unprocessable(`Each ingredient must be at most ${IMPROVE_LIMITS.ingredientMax} characters.`);
+  }
+  if (steps.length > IMPROVE_LIMITS.stepsMax) {
+    throw unprocessable(`A recipe can have at most ${IMPROVE_LIMITS.stepsMax} steps.`);
+  }
+  if (steps.some((s) => s.length > IMPROVE_LIMITS.stepMax)) {
+    throw unprocessable(`Each step must be at most ${IMPROVE_LIMITS.stepMax} characters.`);
+  }
 
   return {
     title,
@@ -100,6 +124,9 @@ function plan(
     if (!target) {
       throw unprocessable("'target' is required.");
     }
+    if (target.length > IMPROVE_LIMITS.paramMax) {
+      throw unprocessable(`'target' must be at most ${IMPROVE_LIMITS.paramMax} characters.`);
+    }
     const direction = body.direction;
     if (direction !== 'less' && direction !== 'more') {
       throw unprocessable("'direction' must be 'less' or 'more'.");
@@ -116,6 +143,9 @@ function plan(
     const to = typeof body.to === 'string' ? body.to.trim() : '';
     if (!from || !to) {
       throw unprocessable("'from' and 'to' ingredient lines are required.");
+    }
+    if (from.length > IMPROVE_LIMITS.paramMax || to.length > IMPROVE_LIMITS.paramMax) {
+      throw unprocessable(`'from' and 'to' must be at most ${IMPROVE_LIMITS.paramMax} characters.`);
     }
     return { params: { from, to }, run: () => improver.reconcileSteps(recipe, from, to) };
   }
@@ -139,24 +169,30 @@ function plan(
       if (!from || !to) {
         throw unprocessable(`'swaps[${i}]' must have non-empty 'from' and 'to' strings.`);
       }
+      if (from.length > IMPROVE_LIMITS.paramMax || to.length > IMPROVE_LIMITS.paramMax) {
+        throw unprocessable(`'swaps[${i}]' fields must be at most ${IMPROVE_LIMITS.paramMax} characters.`);
+      }
       validated.push({ from, to });
     }
     return { params: validated, run: () => improver.reconcileStepsBatch(recipe, validated) };
   }
 
   const goal = typeof body.goal === 'string' && body.goal.trim() ? body.goal.trim() : 'make it healthier';
+  if (goal.length > IMPROVE_LIMITS.paramMax) {
+    throw unprocessable(`'goal' must be at most ${IMPROVE_LIMITS.paramMax} characters.`);
+  }
   return { params: { goal }, run: () => improver.makeHealthier(recipe, goal) };
 }
 
 /**
  * Registers `POST /improve`. Body: `{ mode, recipe, goal? }`. Validates the
- * body, charges the global daily ceiling, then dispatches to the matching AI
- * improvement (substitutes or healthier rewrite). Error mapping is handled
- * centrally.
+ * body, checks cache / coalesces identical in-flight requests, charges daily
+ * caps, then dispatches to the matching AI improvement.
  */
 export function registerImproveRoute(app: FastifyInstance, deps: ImproveDeps): void {
   const { store, globalDailyImproveLimit } = deps;
   const deviceDailyImproveLimit = deps.deviceDailyImproveLimit ?? DEFAULT_DEVICE_DAILY_IMPROVE_LIMIT;
+  const inflight = new Map<string, Promise<unknown>>();
 
   app.post<{ Body: ImproveBody }>('/improve', async (request) => {
     const mode = request.body?.mode as ImproveMode;
@@ -186,17 +222,17 @@ export function registerImproveRoute(app: FastifyInstance, deps: ImproveDeps): v
       return cached;
     }
 
+    // Coalesce concurrent identical requests in-process so they share one AI call.
+    const pending = inflight.get(cacheKey);
+    if (pending) {
+      const result = await pending;
+      await countAi(store, 'improveCacheHit');
+      return result;
+    }
+
     // Charged after validation but before the call, and counted on every
     // attempt rather than on success: a Gemini request that errors out has
-    // already been billed against the project's daily allowance, so only
-    // counting successes would let a failing day run straight through the
-    // ceiling. Rejected bodies never reach here and cost nothing.
-    //
-    // The per-install cap comes first, so one busy device can't spend the
-    // shared ceiling for everyone. Unlike `/extract`, both apply to Plus
-    // members too: the global one is not a per-user allowance - it is the
-    // point past which the shared free-tier quota is gone and the next call
-    // would 502 for everyone.
+    // already been billed against the project's daily allowance.
     const day = dayKey(new Date());
     const mine = await store.incrWithTtl(`q:improve:${deviceIdOf(request)}:${day}`, DAY_TTL_SECONDS);
     if (mine > deviceDailyImproveLimit) {
@@ -210,13 +246,22 @@ export function registerImproveRoute(app: FastifyInstance, deps: ImproveDeps): v
       );
     }
 
-    await countAi(store, 'improve');
-    const result = await run();
+    const promise = (async () => {
+      await countAi(store, 'improve');
+      const result = await run();
+      try {
+        await store.setJson(cacheKey, result, AI_CACHE_TTL_SECONDS);
+      } catch {
+        // the cache is an optimisation
+      }
+      return result;
+    })();
+
+    inflight.set(cacheKey, promise);
     try {
-      await store.setJson(cacheKey, result, AI_CACHE_TTL_SECONDS);
-    } catch {
-      // the cache is an optimisation
+      return await promise;
+    } finally {
+      if (inflight.get(cacheKey) === promise) inflight.delete(cacheKey);
     }
-    return result;
   });
 }

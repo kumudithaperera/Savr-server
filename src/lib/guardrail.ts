@@ -15,9 +15,9 @@ import type { Store } from './store.js';
  *  1. Shared-secret header — the app sends `x-morsel-app-key`; requests without
  *     the matching value are rejected 401. (Baked into the app bundle, so not a
  *     true secret, but it stops trivial `curl` abuse.)
- *  2. Per-IP rate limit — a fixed window held in the shared store, so it
- *     survives the cold starts and redeploys of a free Render instance and stays
- *     correct if we ever run more than one instance.
+ *  2. Per-IP rate limit — fixed windows held in the shared store, split into
+ *     heavy AI/scrape (`rl:ip:heavy:...`) and standard read/lookup (`rl:ip:...`)
+ *     tiers so heavy routes get a tighter ceiling without starving normal reads.
  *  3. Play Integrity attestation on the AI routes, when configured - the check a
  *     script can't fake. Runs last so a flood is cut off by the rate limit
  *     before it spends the daily Google quota. Policy in `integrity.ts`.
@@ -33,6 +33,7 @@ const PROTECTED_PATHS = new Set([
   '/improve',
   '/image-search',
   '/nutrition',
+  '/nutrition/batch',
   // Redemption doesn't spend anything upstream, but an open /redeem is an open
   // invitation to walk the code space, and /entitlement would let anyone probe
   // whether a given device id holds Plus.
@@ -45,15 +46,21 @@ const PROTECTED_PATHS = new Set([
 
 /**
  * Path prefixes protected exactly like `PROTECTED_PATHS`. The ideas board, the
- * recipe feed and Discover have ids in their paths
- * (`/community/posts/<uuid>/vote`, `/discover/items/<uuid>/save`), so they
- * can't be listed path by path.
+ * recipe feed, Discover, grocery weights and Smart Planner have ids or subpaths
+ * (`/community/posts/<uuid>/vote`, `/discover/items/<uuid>/save`,
+ * `/planner/candidates`), so they are matched by prefix.
  */
-const PROTECTED_PREFIXES = ['/community/', '/discover/', '/grocery/'];
+const PROTECTED_PREFIXES = ['/community/', '/discover/', '/grocery/', '/planner/'];
 
 function isProtected(path: string): boolean {
   return PROTECTED_PATHS.has(path) || PROTECTED_PREFIXES.some((prefix) => path.startsWith(prefix));
 }
+
+/**
+ * Heavy AI/scrape routes get their own tighter per-IP bucket so they can't be
+ * flooded at the same rate as cheap read/lookup endpoints, and vice versa.
+ */
+const HEAVY_PATHS = new Set(['/extract', '/improve']);
 
 /**
  * Paths that get the per-IP rate limit but **not** the app-key check, with the
@@ -94,10 +101,12 @@ function secretMatches(provided: unknown, expected: string): boolean {
 }
 
 export interface RateLimitOptions {
-  /** Max requests allowed per IP within the window. */
+  /** Max requests allowed per IP within the window (standard tier). */
   max: number;
   /** Window length in milliseconds. */
   windowMs: number;
+  /** Optional override for heavy AI/scrape routes (`/extract`, `/improve`). */
+  heavyMax?: number;
 }
 
 export const DEFAULT_RATE_LIMIT: RateLimitOptions = { max: 30, windowMs: 60_000 };
@@ -114,12 +123,20 @@ export function createRequestGuard(
   integrity?: IntegrityChecker,
 ) {
   const windowSeconds = Math.ceil(rateLimit.windowMs / 1000);
+  const heavyCeiling = rateLimit.heavyMax ?? Math.max(1, Math.ceil(rateLimit.max / 2));
 
-  async function rateLimited(ip: string, now: number, multiplier: number): Promise<boolean> {
+  async function rateLimited(
+    ip: string,
+    now: number,
+    multiplier: number,
+    heavy: boolean,
+  ): Promise<boolean> {
     // Bucket by window start so each window gets its own self-expiring key.
     const windowStart = Math.floor(now / rateLimit.windowMs);
-    const count = await store.incrWithTtl(`rl:ip:${ip}:${windowStart}`, windowSeconds);
-    return count > rateLimit.max * multiplier;
+    const prefix = heavy ? 'rl:ip:heavy' : 'rl:ip';
+    const ceiling = (heavy ? heavyCeiling : rateLimit.max) * multiplier;
+    const count = await store.incrWithTtl(`${prefix}:${ip}:${windowStart}`, windowSeconds);
+    return count > ceiling;
   }
 
   return async function guard(request: FastifyRequest, reply: FastifyReply): Promise<void> {
@@ -135,7 +152,8 @@ export function createRequestGuard(
       }
     }
 
-    if (await rateLimited(request.ip, Date.now(), rateLimitOnly ?? 1)) {
+    const heavy = HEAVY_PATHS.has(path);
+    if (await rateLimited(request.ip, Date.now(), rateLimitOnly ?? 1, heavy)) {
       await reply
         .status(429)
         .send({ code: 'rate_limited', message: 'Too many requests. Please try again shortly.' });
