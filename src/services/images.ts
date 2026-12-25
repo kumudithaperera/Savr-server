@@ -38,7 +38,10 @@ export function createPexelsPhotoSearch(deps: { pexelsApiKey: string }): PhotoSe
         `&per_page=1&orientation=landscape`;
 
       try {
-        const response = await fetch(url, { headers: { Authorization: apiKey } });
+        const response = await fetch(url, {
+          headers: { Authorization: apiKey },
+          signal: AbortSignal.timeout(8_000),
+        });
         if (!response.ok) return null;
         const body = (await response.json()) as { photos?: PexelsPhoto[] };
         const src = body.photos?.[0]?.src;

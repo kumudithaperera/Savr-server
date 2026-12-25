@@ -34,7 +34,9 @@
  * USDA is what satisfies its attribution requirement.
  */
 
+import { sha256 } from '../lib/ai-cache.js';
 import { upstreamError } from '../lib/errors.js';
+import type { Store } from '../lib/store.js';
 import { brandTokens } from './brand.js';
 import type { NutritionLookup } from './nutrition.js';
 import type { FoodMicros, FoodNutrition } from './nutrition.js';
@@ -44,6 +46,8 @@ const OFF_APP_NAME = 'Morsel';
 const OFF_APP_VERSION = '1.0';
 /** How many candidates to fetch. Hits are ranked by OFF, and we re-rank by completeness. */
 const OFF_PAGE_SIZE = 8;
+const OFF_TIMEOUT_MS = 6_000;
+const OFF_CACHE_TTL_SECONDS = 10 * 60;
 
 /**
  * OFF caps search endpoints at 10 requests/min/IP, and every Morsel search
@@ -74,6 +78,8 @@ export interface OffLookupDeps {
    * and logs a warning.
    */
   contactEmail?: string;
+  /** Optional shared store for cross-instance OFF rate limiting and caching. */
+  store?: Store;
   /** Injectable so the service can be unit-tested without network. */
   fetchImpl?: typeof fetch;
   /** Injectable clock for the rate-budget and cache tests. */
@@ -208,17 +214,25 @@ export function createOpenFoodFactsLookup(deps: OffLookupDeps = {}): OffLookup {
     : `${OFF_APP_NAME}/${OFF_APP_VERSION} (no-contact-email)`;
   const fetchImpl = deps.fetchImpl ?? fetch;
   const now = deps.now ?? (() => Date.now());
+  const sharedStore = deps.store;
 
   const recentSearches: number[] = [];
   const cache = new Map<string, { nutrition: FoodNutrition; cachedAt: number }>();
 
   /** True when this search would still fit inside OFF's per-minute budget. */
-  function withinBudget(): boolean {
+  async function claimBudget(): Promise<boolean> {
     const t = now();
+    if (sharedStore) {
+      const minuteBucket = Math.floor(t / OFF_WINDOW_MS);
+      const count = await sharedStore.incrWithTtl(`rl:off:${minuteBucket}`, 60);
+      return count <= OFF_MAX_SEARCHES_PER_WINDOW;
+    }
     while (recentSearches.length > 0 && t - recentSearches[0] >= OFF_WINDOW_MS) {
       recentSearches.shift();
     }
-    return recentSearches.length < OFF_MAX_SEARCHES_PER_WINDOW;
+    if (recentSearches.length >= OFF_MAX_SEARCHES_PER_WINDOW) return false;
+    recentSearches.push(t);
+    return true;
   }
 
   return {
@@ -226,19 +240,26 @@ export function createOpenFoodFactsLookup(deps: OffLookupDeps = {}): OffLookup {
       const clean = sanitizeQuery(query);
       if (!clean) return null;
 
-      const cacheKey = `${clean}|${(options?.brandTokens ?? []).slice().sort().join(',')}`;
-      const cached = cache.get(cacheKey);
-      if (cached && now() - cached.cachedAt < OFF_CACHE_TTL_MS) {
-        // Refresh insertion order so a hot entry isn't the first evicted.
-        cache.delete(cacheKey);
-        cache.set(cacheKey, cached);
-        return cached.nutrition;
+      const cacheKey = `${clean.toLowerCase()}|${(options?.brandTokens ?? []).slice().sort().join(',')}`;
+      const sharedKey = `off:q:${sha256(cacheKey)}`;
+
+      if (sharedStore) {
+        const sharedCached = await sharedStore.getJson<FoodNutrition>(sharedKey);
+        if (sharedCached) return sharedCached;
+      } else {
+        const cached = cache.get(cacheKey);
+        if (cached && now() - cached.cachedAt < OFF_CACHE_TTL_MS) {
+          // Refresh insertion order so a hot entry isn't the first evicted.
+          cache.delete(cacheKey);
+          cache.set(cacheKey, cached);
+          return cached.nutrition;
+        }
+        if (cached) cache.delete(cacheKey);
       }
-      if (cached) cache.delete(cacheKey);
 
       // Budget spent for this minute: skip OFF rather than queueing (a wait
       // would stall the user's nutrition check) and let USDA answer.
-      if (!withinBudget()) return null;
+      if (!(await claimBudget())) return null;
 
       const url =
         `${OFF_SEARCH}?q=${encodeURIComponent(clean)}` +
@@ -247,8 +268,10 @@ export function createOpenFoodFactsLookup(deps: OffLookupDeps = {}): OffLookup {
 
       let response: Response;
       try {
-        recentSearches.push(now());
-        response = await fetchImpl(url, { headers: { 'User-Agent': userAgent } });
+        response = await fetchImpl(url, {
+          headers: { 'User-Agent': userAgent },
+          signal: AbortSignal.timeout(OFF_TIMEOUT_MS),
+        });
       } catch {
         throw upstreamError('Could not reach Open Food Facts. Please try again.');
       }
@@ -273,11 +296,15 @@ export function createOpenFoodFactsLookup(deps: OffLookupDeps = {}): OffLookup {
       if (!usable) return null;
 
       const nutrition = toNutrition(usable);
-      cache.set(cacheKey, { nutrition, cachedAt: now() });
-      while (cache.size > OFF_CACHE_MAX_ENTRIES) {
-        const oldest = cache.keys().next().value;
-        if (oldest === undefined) break;
-        cache.delete(oldest);
+      if (sharedStore) {
+        await sharedStore.setJson(sharedKey, nutrition, OFF_CACHE_TTL_SECONDS);
+      } else {
+        cache.set(cacheKey, { nutrition, cachedAt: now() });
+        while (cache.size > OFF_CACHE_MAX_ENTRIES) {
+          const oldest = cache.keys().next().value;
+          if (oldest === undefined) break;
+          cache.delete(oldest);
+        }
       }
       return nutrition;
     },

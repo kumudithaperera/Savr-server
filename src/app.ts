@@ -22,7 +22,7 @@ import { createUnconfiguredRecipeFeedDb, type RecipeFeedDb } from './lib/recipe-
 import { createPassthroughRehoster, type ImageRehoster } from './services/rehost.js';
 import { createSupabase, type Supabase } from './lib/supabase.js';
 import { registerAccountRoute } from './routes/account.js';
-import { readAiStats } from './lib/ai-stats.js';
+import { AI_CALLS, AI_SAVES, aiStatsKey } from './lib/ai-stats.js';
 import { withModerationCache } from './services/moderation.js';
 import { registerCommunityRoutes } from './routes/community.js';
 import { registerDiscoverRoutes } from './routes/discover.js';
@@ -128,7 +128,13 @@ export interface AppDeps {
 export function buildApp(deps: AppDeps): FastifyInstance {
   // `trustProxy` makes `request.ip` read X-Forwarded-For. Without it every user
   // behind Render's edge shares one rate-limit bucket.
-  const app = Fastify({ logger: true, trustProxy: true });
+  const app = Fastify({
+    logger: true,
+    trustProxy: true,
+    connectionTimeout: 10_000,
+    requestTimeout: 120_000,
+    keepAliveTimeout: 65_000,
+  });
 
   const store = deps.store ?? createStore({ upstashUrl: '', upstashToken: '' });
   const limits = deps.limits ?? DEFAULT_LIMITS;
@@ -156,37 +162,60 @@ export function buildApp(deps: AppDeps): FastifyInstance {
   //
   // `cache` is this month's hit rate. On the free Apify tier that number decides
   // how far $5 stretches: every hit is an extraction nobody paid for.
+  // Cache `/health` in memory for 30s on Upstash so fleet launch pings don't
+  // fan out into millions of Redis calls. Bypassed on the in-memory store so
+  // tests and local dev observe counter changes immediately.
+  const HEALTH_CACHE_MS = 30_000;
+  let cachedHealth: { body: Record<string, unknown>; at: number } | null = null;
+
   app.get('/health', async () => {
-    const now = new Date();
-    const [
-      hits, misses,
-      dsTriggered, dsSuccess, dsInsufficient, dsFailed,
-      fbTriggered, fbSuccess, fbFailed,
-    ] = await Promise.all([
-      store.getJson<number>(statsKey('hit', now)),
-      store.getJson<number>(statsKey('miss', now)),
-      store.getJson<number>(deepseekStatsKey('triggered', now)),
-      store.getJson<number>(deepseekStatsKey('success', now)),
-      store.getJson<number>(deepseekStatsKey('insufficient', now)),
-      store.getJson<number>(deepseekStatsKey('failed', now)),
-      store.getJson<number>(fallbackStatsKey('triggered', now)),
-      store.getJson<number>(fallbackStatsKey('success', now)),
-      store.getJson<number>(fallbackStatsKey('failed', now)),
-    ]);
-    const hit = hits ?? 0;
-    const miss = misses ?? 0;
+    const nowMs = Date.now();
+    if (store.kind !== 'memory' && cachedHealth && nowMs - cachedHealth.at < HEALTH_CACHE_MS) {
+      return cachedHealth.body;
+    }
+
+    const now = new Date(nowMs);
+    const statKeys = [
+      statsKey('hit', now),
+      statsKey('miss', now),
+      deepseekStatsKey('triggered', now),
+      deepseekStatsKey('success', now),
+      deepseekStatsKey('insufficient', now),
+      deepseekStatsKey('failed', now),
+      fallbackStatsKey('triggered', now),
+      fallbackStatsKey('success', now),
+      fallbackStatsKey('failed', now),
+      ...AI_CALLS.map((name) => aiStatsKey(name, now)),
+      ...AI_SAVES.map((name) => aiStatsKey(name, now)),
+    ];
+    const values = store.mgetJson
+      ? await store.mgetJson<number>(statKeys)
+      : await Promise.all(statKeys.map((key) => store.getJson<number>(key)));
+
+    const hit = values[0] ?? 0;
+    const miss = values[1] ?? 0;
     const total = hit + miss;
 
-    const deepseekTriggered = dsTriggered ?? 0;
-    const deepseekSuccess = dsSuccess ?? 0;
-    const deepseekInsufficient = dsInsufficient ?? 0;
-    const deepseekFailed = dsFailed ?? 0;
+    const deepseekTriggered = values[2] ?? 0;
+    const deepseekSuccess = values[3] ?? 0;
+    const deepseekInsufficient = values[4] ?? 0;
+    const deepseekFailed = values[5] ?? 0;
 
-    const videoTriggered = fbTriggered ?? 0;
-    const videoSuccess = fbSuccess ?? 0;
-    const videoFailed = fbFailed ?? 0;
+    const videoTriggered = values[6] ?? 0;
+    const videoSuccess = values[7] ?? 0;
+    const videoFailed = values[8] ?? 0;
 
-    return {
+    const aiOffset = 9;
+    const calls: Record<string, number> = {};
+    for (let i = 0; i < AI_CALLS.length; i++) {
+      calls[AI_CALLS[i]] = values[aiOffset + i] ?? 0;
+    }
+    const saved: Record<string, number> = {};
+    for (let i = 0; i < AI_SAVES.length; i++) {
+      saved[AI_SAVES[i]] = values[aiOffset + AI_CALLS.length + i] ?? 0;
+    }
+
+    const body = {
       status: 'ok',
       store: store.kind,
       appKey: Boolean(deps.appSharedSecret),
@@ -198,7 +227,7 @@ export function buildApp(deps: AppDeps): FastifyInstance {
         hitRate: total === 0 ? null : Math.round((hit / total) * 100) / 100,
       },
       // Every model request this month, and every one a cache or rule saved.
-      ai: await readAiStats(store, now),
+      ai: { calls, saved },
       deepseek: {
         enabled: Boolean(deps.deepseekParser),
         triggered: deepseekTriggered,
@@ -215,6 +244,11 @@ export function buildApp(deps: AppDeps): FastifyInstance {
         successRate: videoTriggered === 0 ? null : Math.round((videoSuccess / videoTriggered) * 100) / 100,
       },
     };
+
+    if (store.kind !== 'memory') {
+      cachedHealth = { body, at: nowMs };
+    }
+    return body;
   });
 
   const discoverDb = deps.discoverDb ?? createUnconfiguredDiscoverDb();
@@ -227,8 +261,17 @@ export function buildApp(deps: AppDeps): FastifyInstance {
   // Tags rows indexed before tagging moved to rules (or backfilled). Rules
   // only, no model calls. Production only - tests never pass an interval.
   if (deps.discoverSweepMs) {
+    let sweeping = false;
     const timer = setInterval(async () => {
-      await indexer.sweep(100, app.log);
+      if (sweeping) return;
+      sweeping = true;
+      try {
+        const won = await store.setJsonIfAbsent('lock:discover:sweep', Date.now(), 900);
+        if (!won) return;
+        await indexer.sweep(100, app.log);
+      } finally {
+        sweeping = false;
+      }
     }, deps.discoverSweepMs);
     // Don't hold the process open for it (Node's Timeout; typed loosely so
     // the app's DOM-typed tsc pass over this file agrees).
@@ -242,8 +285,8 @@ export function buildApp(deps: AppDeps): FastifyInstance {
     store,
     globalDailyImproveLimit: deps.globalDailyImproveLimit ?? DEFAULT_GLOBAL_DAILY_IMPROVE_LIMIT,
   });
-  registerImageSearchRoute(app, deps);
-  registerNutritionRoute(app, deps);
+  registerImageSearchRoute(app, { ...deps, store });
+  registerNutritionRoute(app, { ...deps, store });
   registerRedeemRoute(app, { store, supabase, redeem: deps.redeem ?? DEFAULT_REDEEM });
   registerAccountRoute(app, { supabase });
   registerCommunityRoutes(app, {

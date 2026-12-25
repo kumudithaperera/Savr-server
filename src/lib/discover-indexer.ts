@@ -103,9 +103,12 @@ export function createDiscoverIndexer(deps: IndexerDeps): DiscoverIndexer {
         });
 
         // Tagged from the extraction's own answer, else from a copy a model
-        // already tagged, else by the word lists alone.
-        const row = await db.getByKey(canonical);
-        if (row && !row.classified_at) {
+        // already tagged, else by the word lists alone. Project only
+        // `classified_at` when available to avoid re-fetching full JSONB.
+        const classified = db.isClassified
+          ? await db.isClassified(canonical)
+          : await db.getByKey(canonical).then((r) => (r ? r.classified_at !== null : null));
+        if (classified === false) {
           let model = facets ?? null;
           if (model) {
             await countAi(deps.store, 'facetsFromExtraction');
@@ -125,12 +128,19 @@ export function createDiscoverIndexer(deps: IndexerDeps): DiscoverIndexer {
 
     async sweep(limit, log) {
       if (!db.configured) return 0;
+      const SWEEP_CONCURRENCY = 5;
       let tagged = 0;
       try {
-        for (const row of await db.unclassified(limit)) {
-          const model = await knownFacets(deps.store, row.recipe);
-          await db.setFacets(row.canonical_key, deriveFacets(row.recipe, model));
-          tagged++;
+        const rows = await db.unclassified(limit);
+        for (let i = 0; i < rows.length; i += SWEEP_CONCURRENCY) {
+          const batch = rows.slice(i, i + SWEEP_CONCURRENCY);
+          await Promise.all(
+            batch.map(async (row) => {
+              const model = await knownFacets(deps.store, row.recipe);
+              await db.setFacets(row.canonical_key, deriveFacets(row.recipe, model));
+              tagged++;
+            }),
+          );
         }
       } catch (error) {
         log?.warn({ err: (error as Error).message }, 'discover: sweep failed');

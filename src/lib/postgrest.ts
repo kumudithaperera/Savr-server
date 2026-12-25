@@ -22,6 +22,8 @@ export interface Postgrest {
   }): Promise<'recorded' | 'duplicate'>;
 }
 
+const POSTGREST_TIMEOUT_MS = 8_000;
+
 export function createPostgrest(config: PostgrestConfig, fetchImpl: typeof fetch = fetch, label = 'db'): Postgrest {
   const base = config.url.replace(/\/$/, '');
   const configured = Boolean(base && config.serviceRoleKey);
@@ -40,6 +42,7 @@ export function createPostgrest(config: PostgrestConfig, fetchImpl: typeof fetch
     async request<T>(path: string, init: RequestInit = {}, ok: number[] = []): Promise<T> {
       const response = await fetchImpl(`${base}/rest/v1/${path}`, {
         ...init,
+        signal: init.signal ?? AbortSignal.timeout(POSTGREST_TIMEOUT_MS),
         headers: headers((init.headers as Record<string, string>) ?? {}),
       });
       if (!response.ok && !ok.includes(response.status)) {
@@ -53,6 +56,7 @@ export function createPostgrest(config: PostgrestConfig, fetchImpl: typeof fetch
     async insertReport(row) {
       const response = await fetchImpl(`${base}/rest/v1/community_reports`, {
         method: 'POST',
+        signal: AbortSignal.timeout(POSTGREST_TIMEOUT_MS),
         headers: headers({ prefer: 'return=minimal' }),
         body: JSON.stringify(row),
       });

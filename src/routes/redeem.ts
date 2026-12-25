@@ -2,7 +2,7 @@ import type { FastifyInstance } from 'fastify';
 
 import { normalizeRedeemCode } from '../config.js';
 import { resolveEntitlement } from '../lib/entitlement.js';
-import { badRequest, codeAlreadyUsed, invalidCode, rateLimited } from '../lib/errors.js';
+import { badRequest, codeAlreadyUsed, HttpError, invalidCode, rateLimited } from '../lib/errors.js';
 import {
   codeClaimKey,
   deviceIdOf,
@@ -55,10 +55,10 @@ export function registerRedeemRoute(app: FastifyInstance, deps: RedeemDeps): voi
    * never age out of the window.
    */
   async function isLockedOut(deviceId: string, ip: string): Promise<boolean> {
-    const [byDevice, byIp] = await Promise.all([
-      store.getJson<number>(failureByDeviceKey(deviceId)),
-      store.getJson<number>(failureByIpKey(ip)),
-    ]);
+    const keys = [failureByDeviceKey(deviceId), failureByIpKey(ip)];
+    const [byDevice, byIp] = store.mgetJson
+      ? await store.mgetJson<number>(keys)
+      : await Promise.all(keys.map((key) => store.getJson<number>(key)));
     return (byDevice ?? 0) >= MAX_FAILED_ATTEMPTS || (byIp ?? 0) >= MAX_FAILED_ATTEMPTS;
   }
 
@@ -102,16 +102,25 @@ export function registerRedeemRoute(app: FastifyInstance, deps: RedeemDeps): voi
     let grantedExpiry = expiresAt;
     if (!won) {
       const existing = await store.getJson<CodeClaim>(codeClaimKey(code));
-      if (existing && existing.deviceId !== deviceId) {
+      if (!existing) {
+        // Fail closed: SET NX lost, meaning the code was already claimed (or
+        // the store is degraded), yet we could not verify the owner. Granting
+        // anyway would make single-use promo codes infinitely reusable.
+        request.log.warn({ deviceId }, 'redeem: claim lost and existing owner unreadable, failing closed');
+        throw new HttpError(
+          503,
+          'service_unavailable',
+          'Redemption is temporarily unavailable. Please try again shortly.',
+        );
+      }
+      if (existing.deviceId !== deviceId) {
         request.log.warn({ deviceId }, 'redeem: code already claimed by another install');
         throw codeAlreadyUsed('That code has already been used on another device.');
       }
       // Same install redeeming again (a reinstall, or a double tap). Honour the
       // original expiry rather than issuing a fresh window, so re-entering a
-      // code can't be used to extend a time-limited grant indefinitely. A null
-      // `existing` means the store couldn't be read - grant on the original
-      // terms rather than stranding someone behind an outage.
-      grantedExpiry = existing?.expiresAt ?? expiresAt;
+      // code can't be used to extend a time-limited grant indefinitely.
+      grantedExpiry = existing.expiresAt;
     }
 
     const grant: PlusGrant = { code, grantedAt: now, expiresAt: grantedExpiry };

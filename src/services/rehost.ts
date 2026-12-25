@@ -104,9 +104,34 @@ export function createSupabaseImageRehoster(
       signal: AbortSignal.timeout(TIMEOUT_MS),
     });
     if (!response.ok) return null;
-    const declared = Number(response.headers.get('content-length') ?? '0');
-    if (declared > MAX_IMAGE_BYTES) return null;
-    const bytes = Buffer.from(await response.arrayBuffer());
+    const declared = Number(response.headers?.get('content-length') ?? '0');
+    if (Number.isFinite(declared) && declared > MAX_IMAGE_BYTES) return null;
+
+    let bytes: Buffer;
+    if (response.body) {
+      const reader = response.body.getReader();
+      const chunks: Uint8Array[] = [];
+      let total = 0;
+      try {
+        for (;;) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          total += value.byteLength;
+          if (total > MAX_IMAGE_BYTES) {
+            await reader.cancel().catch(() => {});
+            return null;
+          }
+          chunks.push(value);
+        }
+      } catch {
+        await reader.cancel().catch(() => {});
+        return null;
+      }
+      bytes = Buffer.concat(chunks, total);
+    } else {
+      bytes = Buffer.from(await response.arrayBuffer());
+    }
+
     if (bytes.length === 0 || bytes.length > MAX_IMAGE_BYTES) return null;
     const mimeType = sniffImageType(bytes);
     return mimeType ? { bytes, mimeType } : null;

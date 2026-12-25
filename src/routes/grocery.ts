@@ -5,7 +5,7 @@ import { countAi } from '../lib/ai-stats.js';
 import { atCapacity, HttpError, rateLimited, unprocessable } from '../lib/errors.js';
 import { deviceIdOf } from '../lib/grants.js';
 import { DAY_TTL_SECONDS, dayKey } from '../lib/period.js';
-import type { Store } from '../lib/store.js';
+import type { Store, StoreEntry } from '../lib/store.js';
 import type { FoodProfileDto, FoodProfiler } from '../services/food-profiles.js';
 
 /**
@@ -62,46 +62,106 @@ export function parseKeys(raw: unknown): string[] {
 
 export function registerGroceryRoutes(app: FastifyInstance, deps: GroceryDeps): void {
   const { store, foodProfiler } = deps;
+  /** Per-food singleflight map coalescing concurrent lookups for the same key. */
+  const inflight = new Map<string, Promise<FoodProfileDto | null>>();
 
   app.post<{ Body: { keys?: unknown } }>('/grocery/profiles', async (request) => {
     if (!foodProfiler) throw new HttpError(503, 'unavailable', 'Food weights are unavailable right now.');
     const keys = parseKeys(request.body?.keys);
 
     const profiles: Record<string, FoodProfileDto | null> = {};
+    if (keys.length === 0) return { profiles };
+
+    const cacheKeys = keys.map(foodProfileCacheKey);
+    const cachedValues = store.mgetJson
+      ? await store.mgetJson<Cached>(cacheKeys)
+      : await Promise.all(cacheKeys.map((k) => store.getJson<Cached>(k)));
+
+    const waitingOn: { key: string; promise: Promise<FoodProfileDto | null> }[] = [];
     const missing: string[] = [];
-    for (const key of keys) {
-      const cached = await store.getJson<Cached>(foodProfileCacheKey(key));
-      if (cached) profiles[key] = cached.profile;
-      else missing.push(key);
-    }
-    if (keys.length > missing.length) await countAi(store, 'foodProfileCacheHit', keys.length - missing.length);
-    if (missing.length === 0) return { profiles };
+    let cacheHits = 0;
 
-    // Charged per request that reaches the model, before the call: a failed
-    // call is still billed (see `/improve`). Cache hits cost nothing.
-    const day = dayKey(new Date());
-    const mine = await store.incrWithTtl(`q:food:${deviceIdOf(request)}:${day}`, DAY_TTL_SECONDS);
-    if (mine > GROCERY_LIMITS.deviceDaily) {
-      throw rateLimited('Too many food lookups today. Please try again tomorrow.');
-    }
-    const today = await store.incrWithTtl(`g:day:food:${day}`, DAY_TTL_SECONDS);
-    if (today > GROCERY_LIMITS.globalDaily) {
-      request.log.warn({ today }, 'global daily food profile ceiling reached');
-      throw atCapacity('Food weights are at capacity today.');
+    for (let i = 0; i < keys.length; i++) {
+      const key = keys[i];
+      const cached = cachedValues[i];
+      if (cached) {
+        profiles[key] = cached.profile;
+        cacheHits++;
+      } else {
+        const pending = inflight.get(key);
+        if (pending) {
+          waitingOn.push({ key, promise: pending });
+          cacheHits++;
+        } else {
+          missing.push(key);
+        }
+      }
     }
 
-    await countAi(store, 'foodProfile');
-    const answered = await foodProfiler.profile(missing);
-    for (const key of missing) {
-      const profile = answered[key] ?? null;
-      profiles[key] = profile;
+    if (cacheHits > 0) await countAi(store, 'foodProfileCacheHit', cacheHits);
+
+    if (missing.length > 0) {
+      // Charged per request that reaches the model, before the call: a failed
+      // call is still billed (see `/improve`). Cache hits cost nothing.
+      const day = dayKey(new Date());
+      const mine = await store.incrWithTtl(`q:food:${deviceIdOf(request)}:${day}`, DAY_TTL_SECONDS);
+      if (mine > GROCERY_LIMITS.deviceDaily) {
+        throw rateLimited('Too many food lookups today. Please try again tomorrow.');
+      }
+      const today = await store.incrWithTtl(`g:day:food:${day}`, DAY_TTL_SECONDS);
+      if (today > GROCERY_LIMITS.globalDaily) {
+        request.log.warn({ today }, 'global daily food profile ceiling reached');
+        throw atCapacity('Food weights are at capacity today.');
+      }
+
+      const batchPromise = (async () => {
+        await countAi(store, 'foodProfile');
+        return foodProfiler.profile(missing);
+      })();
+
+      for (const key of missing) {
+        const keyPromise = batchPromise.then((answered) => answered[key] ?? null);
+        inflight.set(key, keyPromise);
+      }
+
+      let answered: Record<string, FoodProfileDto | null>;
       try {
-        const cached: Cached = { profile };
-        await store.setJson(foodProfileCacheKey(key), cached, profile ? PROFILE_TTL_SECONDS : UNKNOWN_TTL_SECONDS);
+        answered = await batchPromise;
+      } finally {
+        for (const key of missing) {
+          inflight.delete(key);
+        }
+      }
+
+      const toWrite: StoreEntry[] = [];
+      for (const key of missing) {
+        const profile = answered[key] ?? null;
+        profiles[key] = profile;
+        toWrite.push({
+          key: foodProfileCacheKey(key),
+          value: { profile } satisfies Cached,
+          ttlSeconds: profile ? PROFILE_TTL_SECONDS : UNKNOWN_TTL_SECONDS,
+        });
+      }
+
+      try {
+        if (store.msetJson) {
+          await store.msetJson(toWrite);
+        } else {
+          await Promise.all(toWrite.map((e) => store.setJson(e.key, e.value, e.ttlSeconds)));
+        }
       } catch {
         // the cache is an optimisation
       }
     }
+
+    if (waitingOn.length > 0) {
+      const settled = await Promise.all(waitingOn.map((w) => w.promise));
+      for (let i = 0; i < waitingOn.length; i++) {
+        profiles[waitingOn[i].key] = settled[i];
+      }
+    }
+
     return { profiles };
   });
 }

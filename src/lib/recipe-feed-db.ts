@@ -94,6 +94,8 @@ export interface FeedQuery {
   offset: number;
   limit: number;
   excludeAuthors: string[];
+  /** Include full `recipe` JSONB (only needed by Smart Planner; list/remixes omit it). */
+  includeRecipe?: boolean;
 }
 
 export type FeedTarget = 'recipe_post' | 'recipe_comment';
@@ -136,6 +138,18 @@ const ORDER: Record<FeedSort, string> = {
   most_remixed: 'remix_count.desc,save_count.desc,created_at.desc',
 };
 
+/**
+ * Columns needed for list/remix cards - deliberately excludes TOASTed `recipe`
+ * JSONB, `search_text`, and `search_tsv` to cut Postgres egress and Redis bloat.
+ */
+const LIST_COLUMNS =
+  'id,author_hash,author_name,remix_of,note,title,image_url,source_url,source_platform,' +
+  'category,servings,calories,protein,carbs,fat,diet_tags,total_minutes,' +
+  'save_count,remix_count,comment_count,report_count,hidden,needs_review,removed,created_at,updated_at';
+
+/** Full post columns for single-item detail and planner, still excluding `search_text`/`search_tsv`. */
+const DETAIL_COLUMNS = `${LIST_COLUMNS},recipe`;
+
 // --- Supabase ---------------------------------------------------------------
 
 export function createSupabaseRecipeFeedDb(
@@ -151,6 +165,7 @@ export function createSupabaseRecipeFeedDb(
 
     async list(query) {
       const tooMany = query.excludeAuthors.length > MAX_URL_EXCLUSIONS;
+      const select = query.includeRecipe ? DETAIL_COLUMNS : LIST_COLUMNS;
       const params = [
         visible,
         query.excludeAuthors.length > 0 && !tooMany ? `author_hash=not.in.${inList(query.excludeAuthors)}` : '',
@@ -158,7 +173,7 @@ export function createSupabaseRecipeFeedDb(
       ].filter(Boolean);
       const page = (offset: number, limit: number) =>
         db.request<FeedPostRow[]>(
-          `recipe_posts?select=*&${params.join('&')}&order=${ORDER[query.sort]}&offset=${offset}&limit=${limit}`,
+          `recipe_posts?select=${select}&${params.join('&')}&order=${ORDER[query.sort]}&offset=${offset}&limit=${limit}`,
         );
       if (!tooMany) return page(query.offset, query.limit);
 
@@ -176,13 +191,13 @@ export function createSupabaseRecipeFeedDb(
     },
 
     async get(id) {
-      const rows = await db.request<FeedPostRow[]>(`recipe_posts?select=*&id=eq.${enc(id)}&limit=1`);
+      const rows = await db.request<FeedPostRow[]>(`recipe_posts?select=${DETAIL_COLUMNS}&id=eq.${enc(id)}&limit=1`);
       return rows[0] ?? null;
     },
 
     async remixesOf(id, limit) {
       return db.request<FeedPostRow[]>(
-        `recipe_posts?select=*&remix_of=eq.${enc(id)}&${visible}&order=${ORDER.popular}&limit=${limit}`,
+        `recipe_posts?select=${LIST_COLUMNS}&remix_of=eq.${enc(id)}&${visible}&order=${ORDER.popular}&limit=${limit}`,
       );
     },
 

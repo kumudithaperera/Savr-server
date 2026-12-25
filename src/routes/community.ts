@@ -18,6 +18,7 @@ import {
   type BlockCaller,
 } from '../lib/community-kit.js';
 import { badRequest, HttpError, rateLimited } from '../lib/errors.js';
+import { cachedSnapshot, invalidateSnapshots } from '../lib/snapshot-cache.js';
 import type { Store } from '../lib/store.js';
 import type { Supabase } from '../lib/supabase.js';
 import { localCheck } from '../services/moderation.js';
@@ -228,11 +229,18 @@ export function registerCommunityRoutes(app: FastifyInstance, deps: CommunityOpt
     return post;
   }
 
+  const BOARD_COUNTS_SNAPSHOT_KEY = 'community:board:counts';
+
   /**
    * How many posts each tab holds, and how many shipped ideas came from the
    * community rather than the Morsel team, for what the caller can see.
+   * Uses the grouped Postgres RPC when available, cached via `cachedSnapshot`
+   * for unfiltered callers.
    */
-  async function boardCounts(excludeAuthors: string[]): Promise<BoardCounts> {
+  async function computeBoardCounts(excludeAuthors: string[]): Promise<BoardCounts> {
+    if (db.boardCounts) {
+      return db.boardCounts(excludeAuthors);
+    }
     const kinds = await db.listPostKinds({
       statuses: ['open', 'planned', 'in_progress', 'shipped'],
       excludeAuthors,
@@ -244,6 +252,21 @@ export function registerCommunityRoutes(app: FastifyInstance, deps: CommunityOpt
       shipped: shipped.length,
       shippedFromCommunity: shipped.filter((k) => k.author_hash !== TEAM_AUTHOR_HASH).length,
     };
+  }
+
+  async function boardCounts(
+    excludeAuthors: string[],
+    warn: (message: string) => void,
+  ): Promise<BoardCounts> {
+    if (excludeAuthors.length === 0) {
+      return cachedSnapshot({
+        store,
+        key: BOARD_COUNTS_SNAPSHOT_KEY,
+        refresh: () => computeBoardCounts([]),
+        warn,
+      });
+    }
+    return computeBoardCounts(excludeAuthors);
   }
 
   // --- reads --------------------------------------------------------------
@@ -270,10 +293,11 @@ export function registerCommunityRoutes(app: FastifyInstance, deps: CommunityOpt
       excludeAuthors,
     });
     const page = rows.slice(0, COMMUNITY_LIMITS.pageSize);
-    const votes = me ? await db.votesBy(me, page.map((p) => p.id)) : new Map<string, 1 | -1>();
-
-    // Counts ride along with the first page only: they label the tabs and headings.
-    const counts = offset === 0 ? await boardCounts(excludeAuthors) : undefined;
+    // Votes and first-page board counts are independent; run them in parallel.
+    const [votes, counts] = await Promise.all([
+      me ? db.votesBy(me, page.map((p) => p.id)) : Promise.resolve(new Map<string, 1 | -1>()),
+      offset === 0 ? boardCounts(excludeAuthors, (m) => request.log.warn(m)) : Promise.resolve(undefined),
+    ]);
 
     return {
       posts: page.map((row) => toPostDto(row, me, votes.get(row.id) ?? 0)),
@@ -322,6 +346,7 @@ export function registerCommunityRoutes(app: FastifyInstance, deps: CommunityOpt
     const me = await writer(request, 'post');
     const needsReview = screen(details ? `${title}\n\n${details}` : title, 'post', request);
     const row = await db.insertPost({ author_hash: me, title, body: details, needs_review: needsReview });
+    await invalidateSnapshots(store, [BOARD_COUNTS_SNAPSHOT_KEY]);
     request.log.info({ postId: row.id }, 'community: post created');
     return reply.status(201).send({ post: toPostDto(row, me, 0) });
   });
@@ -334,6 +359,7 @@ export function registerCommunityRoutes(app: FastifyInstance, deps: CommunityOpt
     // Same answer for "not yours" and "doesn't exist": no ownership oracle.
     if (!post || !me || post.author_hash !== me || post.status === 'removed') throw notFound();
     await db.removePost(id);
+    await invalidateSnapshots(store, [BOARD_COUNTS_SNAPSHOT_KEY]);
     return { deleted: true };
   });
 
@@ -414,6 +440,9 @@ export function registerCommunityRoutes(app: FastifyInstance, deps: CommunityOpt
       reason: reason as ReportReason,
       note: note || null,
     });
+    if (targetType === 'post' && outcome === 'recorded') {
+      await invalidateSnapshots(store, [BOARD_COUNTS_SNAPSHOT_KEY]);
+    }
     request.log.info({ targetType, targetId, reason, outcome }, 'community: report');
     // A repeat report is acknowledged the same way; the person did nothing wrong.
     return { reported: true };

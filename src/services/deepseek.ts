@@ -192,6 +192,7 @@ export function createDeepSeekRecipeParser(
             'Content-Type': 'application/json',
             Authorization: `Bearer ${config.deepseekApiKey}`,
           },
+          signal: AbortSignal.timeout(25_000),
           body: JSON.stringify({
             model: config.deepseekModel,
             messages: [

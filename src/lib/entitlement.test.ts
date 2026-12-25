@@ -27,7 +27,7 @@ function supabaseReturning(row: SubscriptionRow | null): Supabase {
     canWrite: true,
     subscriptionForToken: vi.fn(async () => row),
     recordEvent: vi.fn(async () => 'recorded' as const),
-    applySubscription: vi.fn(async () => true),
+    applySubscription: vi.fn(async () => 'applied' as const),
     deleteUserForToken: vi.fn(async () => 'failed' as const),
     userIdForToken: vi.fn(async () => null),
   };
@@ -39,7 +39,7 @@ const noSupabase: Supabase = {
   canWrite: false,
   subscriptionForToken: vi.fn(async () => null),
   recordEvent: vi.fn(async () => 'failed' as const),
-  applySubscription: vi.fn(async () => false),
+  applySubscription: vi.fn(async () => 'superseded' as const),
   deleteUserForToken: vi.fn(async () => 'failed' as const),
   userIdForToken: vi.fn(async () => null),
 };

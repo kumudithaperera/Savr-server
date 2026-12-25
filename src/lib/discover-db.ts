@@ -47,6 +47,10 @@ const LIST_COLUMNS =
   'id,canonical_key,source_url,source_platform,creator,title,image_url,category,servings,' +
   'calories,protein,carbs,fat,diet_tags,total_minutes,save_count,created_at';
 
+/** Full row columns excluding the generated `search_tsv` tsvector. */
+const DETAIL_COLUMNS =
+  `${LIST_COLUMNS},ingredients,recipe,classified_at,search_text,report_count,hidden,updated_at`;
+
 export type DiscoverSort = 'popular' | 'new';
 
 export interface DiscoverQuery {
@@ -78,6 +82,8 @@ export interface DiscoverDb {
   /** Visible or not - the route decides. */
   getById(id: string): Promise<IndexRow | null>;
   getByKey(canonicalKey: string): Promise<IndexRow | null>;
+  /** Projects only `classified_at` so the indexer avoids transferring full `recipe` JSONB. */
+  isClassified?(canonicalKey: string): Promise<boolean | null>;
   setFacets(canonicalKey: string, facets: RecipeFacets): Promise<void>;
   setImage(canonicalKey: string, imageUrl: string | null): Promise<void>;
   /** Oldest untagged rows first, for the tag sweep. */
@@ -99,7 +105,7 @@ export function createSupabaseDiscoverDb(config: PostgrestConfig, deps: { fetch?
   const enc = encodeURIComponent;
 
   async function one(filter: string): Promise<IndexRow | null> {
-    const rows = await db.request<IndexRow[]>(`recipe_index?select=*&${filter}&limit=1`);
+    const rows = await db.request<IndexRow[]>(`recipe_index?select=${DETAIL_COLUMNS}&${filter}&limit=1`);
     return rows[0] ?? null;
   }
 
@@ -149,6 +155,14 @@ export function createSupabaseDiscoverDb(config: PostgrestConfig, deps: { fetch?
     getById: (id) => one(`id=eq.${enc(id)}`),
     getByKey: (key) => one(`canonical_key=eq.${enc(key)}`),
 
+    async isClassified(canonicalKey) {
+      const rows = await db.request<{ classified_at: string | null }[]>(
+        `recipe_index?select=classified_at&canonical_key=eq.${enc(canonicalKey)}&limit=1`,
+      );
+      if (rows.length === 0) return null;
+      return rows[0].classified_at !== null;
+    },
+
     async setFacets(canonicalKey, facets) {
       await patch(canonicalKey, {
         diet_tags: facets.dietTags,
@@ -163,7 +177,7 @@ export function createSupabaseDiscoverDb(config: PostgrestConfig, deps: { fetch?
 
     async unclassified(limit) {
       return db.request<IndexRow[]>(
-        `recipe_index?select=*&classified_at=is.null&hidden=is.false&order=created_at.asc&limit=${limit}`,
+        `recipe_index?select=canonical_key,recipe&classified_at=is.null&hidden=is.false&order=created_at.asc&limit=${limit}`,
       );
     },
 
@@ -248,6 +262,11 @@ export function createMemoryDiscoverDb(): DiscoverDb & {
     async getByKey(key) {
       const row = rows.get(key);
       return row ? copy(row) : null;
+    },
+
+    async isClassified(key) {
+      const row = rows.get(key);
+      return row ? row.classified_at !== null : null;
     },
 
     async setFacets(canonicalKey, facets) {

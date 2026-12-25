@@ -164,13 +164,18 @@ function lines(raw: unknown, maxItems: number, maxLength: number, what: string):
 
 const BASE64 = /^[A-Za-z0-9+/]+={0,2}$/;
 
+interface ParsedUpload extends UploadedImage {
+  /** Original base64 payload preserved so moderation avoids re-encoding `bytes`. */
+  base64: string;
+}
+
 /**
  * The photo uploaded with a share (`{ mimeType, data }`, base64). The bytes'
  * own signature decides the type; the claimed mimeType is ignored. Absent =
  * null; present but unusable = 400, so the person learns the photo was
  * refused instead of it silently vanishing.
  */
-function parseUpload(raw: unknown): UploadedImage | null {
+function parseUpload(raw: unknown): ParsedUpload | null {
   if (raw == null) return null;
   const data = (raw as { data?: unknown }).data;
   if (typeof data !== 'string' || data.length === 0 || data.length > Math.ceil((MAX_IMAGE_BYTES * 4) / 3) + 4) {
@@ -180,7 +185,7 @@ function parseUpload(raw: unknown): UploadedImage | null {
   const bytes = Buffer.from(data, 'base64');
   const mimeType = sniffImageType(bytes);
   if (!mimeType) throw badRequest('Photos must be JPEG, PNG or WebP.');
-  return { bytes, mimeType };
+  return { bytes, mimeType, base64: data };
 }
 
 /** Validates the recipe someone is sharing. Returns it plus the photo to keep. */
@@ -424,7 +429,7 @@ export function registerRecipeFeedRoutes(app: FastifyInstance, deps: RecipeFeedO
     if (facets) await countAi(store, 'facetsReused');
 
     const verdict = await screen(typed, content, 'recipe', request, {
-      image: upload ? { mimeType: upload.mimeType, data: upload.bytes.toString('base64') } : undefined,
+      image: upload ? { mimeType: upload.mimeType, data: upload.base64 } : undefined,
       bodyKnown: sameBody.length > 0,
       wantFacets: !facets,
     });
@@ -465,20 +470,30 @@ export function registerRecipeFeedRoutes(app: FastifyInstance, deps: RecipeFeedO
     const blocked = await blockedBy(request, me);
     const list = (excludeAuthors: string[]): Promise<FeedPostRow[]> =>
       db.list({ filters, sort, offset, limit: FEED_LIMITS.pageSize + 1, excludeAuthors });
-    // The default first page is the same rows for every caller; only `isMine`
-    // and the caller's blocks differ, so the shared snapshot holds raw rows and
-    // both are applied per request. Searches and filters stay live.
-    const rows =
-      offset === 0 && !hasFilters(filters)
-        ? (
-            await cachedSnapshot({
-              store,
-              key: `feed:list:${sort}`,
-              refresh: () => list([]),
-              warn: (message) => request.log.warn(message),
-            })
-          ).filter((row) => !blocked.includes(row.author_hash))
-        : await list(blocked);
+    // The default first page is shared across callers via snapshot cache.
+    // Callers with blocks filter the snapshot in memory unless filtering would
+    // shrink a full page (pageSize + 1) down to <= pageSize and falsely cut off
+    // `nextCursor`, in which case we fall back to a live filtered query.
+    let rows: FeedPostRow[];
+    if (offset === 0 && !hasFilters(filters)) {
+      const snapshot = await cachedSnapshot({
+        store,
+        key: `feed:list:${sort}`,
+        refresh: () => list([]),
+        warn: (message) => request.log.warn(message),
+      });
+      if (blocked.length === 0) {
+        rows = snapshot;
+      } else {
+        const filtered = snapshot.filter((row) => !blocked.includes(row.author_hash));
+        rows =
+          snapshot.length > FEED_LIMITS.pageSize && filtered.length <= FEED_LIMITS.pageSize
+            ? await list(blocked)
+            : filtered;
+      }
+    } else {
+      rows = await list(blocked);
+    }
     const page = rows.slice(0, FEED_LIMITS.pageSize);
     return {
       posts: page.map((row) => toPostDto(row, me)),
