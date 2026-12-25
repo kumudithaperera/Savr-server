@@ -369,9 +369,16 @@ export function registerExtractRoute(app: FastifyInstance, deps: ExtractDeps): v
     const pending = inflight.get(canonical);
     if (pending) {
       request.log.info({ url, canonical, platform, coalesced: true }, 'extract joined in-flight request');
-      const shared = await pending;
-      await store.incrWithTtl(statsKey('hit', now), STATS_TTL_SECONDS);
-      return { ...shared, sourceUrl: url };
+      // A rate limit belongs to the caller who hit it, so don't pass it on:
+      // carry on and extract under this caller's own limits.
+      const shared = await pending.catch((error: unknown) => {
+        if (error instanceof HttpError && error.code === 'rate_limited') return null;
+        throw error;
+      });
+      if (shared) {
+        await store.incrWithTtl(statsKey('hit', now), STATS_TTL_SECONDS);
+        return { ...shared, sourceUrl: url };
+      }
     }
 
     await store.incrWithTtl(statsKey('miss', now), STATS_TTL_SECONDS);

@@ -68,7 +68,7 @@ describe('createBrandFirstNutritionLookup', () => {
     const lookup = createBrandFirstNutritionLookup({ usda, off });
 
     await expect(lookup.search('Barilla spaghetti')).resolves.toEqual({ nutrition: offValue, source: 'openfoodfacts' });
-    expect(off.search).toHaveBeenCalledWith('Barilla spaghetti', { brandTokens: ['barilla'] });
+    expect(off.search).toHaveBeenCalledWith('Barilla spaghetti', expect.objectContaining({ brandTokens: ['barilla'] }));
     expect(usda.search).not.toHaveBeenCalled();
   });
 
@@ -78,7 +78,7 @@ describe('createBrandFirstNutritionLookup', () => {
     const lookup = createBrandFirstNutritionLookup({ usda, off });
 
     await expect(lookup.search('Barilla spaghetti')).resolves.toEqual({ nutrition: usdaValue, source: 'usda' });
-    expect(off.search).toHaveBeenCalledWith('Barilla spaghetti', { brandTokens: ['barilla'] });
+    expect(off.search).toHaveBeenCalledWith('Barilla spaghetti', expect.objectContaining({ brandTokens: ['barilla'] }));
     expect(usda.search).toHaveBeenCalledWith('Barilla spaghetti');
   });
 
@@ -120,7 +120,7 @@ describe('createBrandFirstNutritionLookup', () => {
     const lookup = createBrandFirstNutritionLookup({ usda, off, deepseek });
 
     await expect(lookup.search('Barilla spaghetti')).resolves.toEqual({ nutrition: deepseekValue, source: 'deepseek' });
-    expect(off.search).toHaveBeenCalledWith('Barilla spaghetti', { brandTokens: ['barilla'] });
+    expect(off.search).toHaveBeenCalledWith('Barilla spaghetti', expect.objectContaining({ brandTokens: ['barilla'] }));
     expect(usda.search).toHaveBeenCalledWith('Barilla spaghetti');
     expect(deepseek.search).toHaveBeenCalledWith('Barilla spaghetti');
   });

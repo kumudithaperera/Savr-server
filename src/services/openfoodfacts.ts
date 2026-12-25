@@ -95,6 +95,8 @@ export interface OffLookup {
 export interface OffSearchOptions {
   /** Brand tokens detected in the ingredient text; candidates must carry one. */
   brandTokens?: string[];
+  /** Called when a null means OFF couldn't be asked, not that it has no match. */
+  onUnconfirmed?: () => void;
 }
 
 interface OffHit {
@@ -259,7 +261,10 @@ export function createOpenFoodFactsLookup(deps: OffLookupDeps = {}): OffLookup {
 
       // Budget spent for this minute: skip OFF rather than queueing (a wait
       // would stall the user's nutrition check) and let USDA answer.
-      if (!(await claimBudget())) return null;
+      if (!(await claimBudget())) {
+        options?.onUnconfirmed?.();
+        return null;
+      }
 
       const url =
         `${OFF_SEARCH}?q=${encodeURIComponent(clean)}` +
@@ -275,7 +280,10 @@ export function createOpenFoodFactsLookup(deps: OffLookupDeps = {}): OffLookup {
       } catch {
         throw upstreamError('Could not reach Open Food Facts. Please try again.');
       }
-      if (!response.ok) return null;
+      if (!response.ok) {
+        options?.onUnconfirmed?.();
+        return null;
+      }
 
       const body = (await response.json()) as { hits?: OffHit[] };
       const products = (body.hits ?? []).map((hit) => hit.product ?? hit);

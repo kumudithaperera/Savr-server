@@ -81,4 +81,22 @@ describe('review regressions', () => {
     expect(res.statusCode).toBe(500);
     expect(unhandled).not.toHaveBeenCalled();
   });
+
+  it('marks a generic stand-in for a brand OFF could not look up as unconfirmed', async () => {
+    const value = { macros: { caloriesPer100g: 1, proteinPer100g: 1, carbsPer100g: 1, fatPer100g: 1 } };
+    const lookup = createBrandFirstNutritionLookup({
+      usda: { search: async () => value as never },
+      off: {
+        search: async (_query, options) => {
+          options?.onUnconfirmed?.();
+          return null;
+        },
+      },
+    });
+    const onUnconfirmed = vi.fn();
+
+    await lookup.search('Barilla spaghetti', { onUnconfirmed });
+
+    expect(onUnconfirmed).toHaveBeenCalled();
+  });
 });

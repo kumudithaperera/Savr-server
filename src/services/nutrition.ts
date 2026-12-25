@@ -386,7 +386,7 @@ export function createBrandFirstNutritionLookup(deps: {
       await countAi(deps.store, 'deepseek');
     }
     const deepseek = await deps.deepseek.search(query);
-    return deepseek ? { nutrition: deepseek, source: 'deepseek' } : null;
+    return deepseek ? { nutrition: deepseek, source: 'deepseek' } : unconfirmed();
   }
 
   return {
@@ -408,13 +408,21 @@ export function createBrandFirstNutritionLookup(deps: {
       }
 
       let branded: FoodNutrition | null = null;
+      let offUnavailable = false;
       try {
-        branded = await deps.off.search(query, { brandTokens: brands });
+        branded = await deps.off.search(query, {
+          brandTokens: brands,
+          onUnconfirmed: () => (offUnavailable = true),
+        });
       } catch {
         // OFF down doesn't fail the check - fall through to USDA below.
+        offUnavailable = true;
       }
       if (branded) return { nutrition: branded, source: 'openfoodfacts' };
 
+      // A generic value standing in for a brand OFF couldn't look up isn't
+      // worth keeping for everyone.
+      if (offUnavailable) options?.onUnconfirmed?.();
       try {
         const usda = await deps.usda.search(query);
         return usda ? { nutrition: usda, source: 'usda' } : null;
